@@ -1,5 +1,10 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] mode_laning_generic start')
 local Utils = require( GetScriptDirectory()..'/FunLib/utils')
 local J = require( GetScriptDirectory()..'/FunLib/jmz_func')
+local LanePlay = require(GetScriptDirectory()..'/FunLib/lane_play')
+local SafeCall = require(GetScriptDirectory()..'/FunLib/safe_call')
+local Objectives = require(GetScriptDirectory()..'/FunLib/objectives')
 
 local Version      = require(GetScriptDirectory()..'/FunLib/version')
 local Localization = require(GetScriptDirectory()..'/FunLib/localization')
@@ -33,7 +38,86 @@ function GetDesire()
 	PickOneAnnouncer()
 	AnnounceMessages()
 
+	-- Deaths in the laning stage, for "this lane is lost" below.
+	if not bot:IsAlive() then
+		if not bot._laneDeadNow then
+			bot._laneDeadNow = true
+			bot._laneDeaths = bot._laneDeaths or {}
+			table.insert(bot._laneDeaths, DotaTime())
+		end
+	else
+		bot._laneDeadNow = nil
+	end
 	if bot:IsInvulnerable() or not bot:IsHero() or not bot:IsAlive() or not string.find(botName, "hero") or bot:IsIllusion() then return BOT_MODE_DESIRE_NONE end
+	-- A support that died twice in 4 minutes in a lane we lose: not back into
+	-- it for now (warding, pulls, roaming take over). Lion respawned and died
+	-- to Viper and Techies in the bottom lane three times in 3 minutes.
+	if J.GetPosition(bot) >= 4 and bot._laneDeaths then
+		local recent = 0
+		for _, dt in ipairs(bot._laneDeaths) do if DotaTime() - dt < 240 then recent = recent + 1 end end
+		-- Not while our core in that lane is being hit by their heroes: Crystal
+		-- Maiden went for a lotus and a ward while Pudge and Abaddon killed
+		-- her Gyrocopter (9105594922, 4:30).
+		local coreHit = false
+		for i = 1, 5 do
+			local m = GetTeamMember(i)
+			if m and m ~= bot and m:IsAlive() and J.GetPosition(m) <= 3 and m:GetAssignedLane() == bot:GetAssignedLane()
+			and GetUnitToUnitDistance(m, bot) < 2500 and m:WasRecentlyDamagedByAnyHero(2.0) then coreHit = true end
+		end
+		if recent >= 2 and not coreHit then
+			local front = GetLaneFrontLocation(GetTeam(), bot:GetAssignedLane(), 0)
+			local ok, ratio = pcall(Objectives.FightAt, front, bot)
+			if ok and ratio and ratio < 0.8 then
+				if DotaTime() - (bot._laneLostLogT or -math.huge) > 60 then
+					bot._laneLostLogT = DotaTime()
+					print(string.format('[Lane] %s: died %d times in 4 min, lane lost (x%.2f): stays out of it', botName, recent, ratio))
+				end
+				return 0.1
+			end
+		end
+	end
+	-- A core that died twice in 4 minutes in a lane we lose there: the other
+	-- side lane when it's quiet and we hold it, else the jungle for 2 minutes
+	-- (Gyrocopter died 6 times in the bottom lane by 8:37 to Omniknight and
+	-- Skywrath and walked back each time, bot vs bot 9105560137).
+	if J.GetPosition(bot) <= 3 and J.GetPosition(bot) ~= 2 and bot._laneDeaths and (DotaTime() < 10 * 60 or J.IsInLaningPhase()) then
+		local t = DotaTime()
+		local recent = 0
+		for _, dt in ipairs(bot._laneDeaths) do if t - dt < 240 then recent = recent + 1 end end
+		local swapOn = bot._laneSwap and t < bot._laneSwap.untilT
+		local jungleOn = (bot._lostLaneUntil or -math.huge) > t
+		if recent >= 2 and not swapOn and not jungleOn and t - (bot._laneLostDecideT or -math.huge) > 60 then
+			local own = bot:GetAssignedLane()
+			local front = GetLaneFrontLocation(GetTeam(), own, 0)
+			local ok, ratio = pcall(Objectives.FightAt, front, bot)
+			if ok and ratio and ratio < 0.8 then
+				bot._laneLostDecideT = t
+				local other = (own == LANE_TOP) and LANE_BOT or (own == LANE_BOT) and LANE_TOP or nil
+				local choice
+				if other then
+					local of = GetLaneFrontLocation(GetTeam(), other, 0)
+					local seen = 0
+					for _, pid in pairs(GetTeamPlayers(GetOpposingTeam())) do
+						if IsHeroAlive(pid) then
+							local info = GetHeroLastSeenInfo(pid)
+							local d = info and info[1]
+							if d and d.time_since_seen < 30 and (d.location - of):Length2D() < 2000 then seen = seen + 1 end
+						end
+					end
+					local ok2, r2 = pcall(Objectives.FightAt, of, bot)
+					if seen <= 1 and ok2 and r2 and r2 >= 1.0 then choice = other end
+				end
+				if choice then
+					bot._laneSwap = { lane = choice, untilT = t + 180 }
+					print(string.format('[Lane] %s: died %d times in 4 min, lane %d lost (x%.2f): moves to lane %d', botName, recent, own, ratio, choice))
+				else
+					bot._lostLaneUntil = t + 120
+					print(string.format('[Lane] %s: died %d times in 4 min, lane %d lost (x%.2f): farms the jungle', botName, recent, own, ratio))
+				end
+			end
+		end
+		if (bot._lostLaneUntil or -math.huge) > t then return 0.1 end
+	end
 	local botLV = bot:GetLevel()
 	local currentTime = DotaTime()
 
@@ -59,6 +143,10 @@ function GetDesire()
 	if GetGameMode() == 23 then currentTime = currentTime * 1.65 end
 	if currentTime < 0 then return BOT_ACTION_DESIRE_NONE end
 
+	-- Harass windows: spells on the lane enemies (supports trade freely,
+	-- cores between last hits).
+	SafeCall('LanePlay.Harass', LanePlay.Harass, bot)
+
 	-- if DotaTime() > 20 and DotaTime() - skipLaningState.lastCheckTime < skipLaningState.checkGap then
 	-- 	if skipLaningState.count > 6 then
 	-- 		print('[WARN] Bot ' ..botName.. ' switching modes too often, now stop it for laning to avoid conflicts.')
@@ -77,11 +165,21 @@ function GetDesire()
 	-- 	return BOT_MODE_DESIRE_NONE
 	-- end
 
+	-- Hit by a hero lately: off the lane only in real danger (the exchange
+	-- says they kill us first or we must leave). "Hit in 5 s and not
+	-- WeAreStronger by heads" switched the laning mode off after any harass,
+	-- the retreat stayed on at desire 0 ("no retreat wanted (mode
+	-- lingers)" 31-54 s per core by 10:00) and Dire's cores lost every lane:
+	-- Juggernaut 2 last hits at 5:00, Templar Assassin standing 30% of the
+	-- first 5 minutes (9106931707). The step out of a harasser's range is
+	-- the laning Think's own (LanePlay).
 	if bot:WasRecentlyDamagedByAnyHero(5)
 	and #J.Utils.GetLastSeenEnemyIdsNearLocation(bot:GetLocation(), 800) > 0 then
+		local c = bot._combat
+		local danger = c and (c.retreat or (c.ttkThem and c.ttkThem <= 3))
 		local nLaneFrontLocation = GetLaneFrontLocation(GetTeam(), bot:GetAssignedLane(), 0)
 		local nDistFromLane = GetUnitToLocationDistance(bot, nLaneFrontLocation)
-		if not J.WeAreStronger(bot, 1200) or (nDistFromLane > 700 and J.GetHP(bot) < 0.7) then
+		if danger or (nDistFromLane > 1200 and J.GetHP(bot) < 0.5) then
 			return BOT_MODE_DESIRE_NONE
 		end
 	end
@@ -93,6 +191,21 @@ function GetDesire()
 	-- if J.ShouldGoFarmDuringLaning(bot) then
 	-- 	return 0.2
 	-- end
+
+	-- A core by an empty lane after 8:00 (no enemy creeps within 1500, no
+	-- enemy hero within 1600): the laning mode has nothing to do there, let
+	-- farming, pushing and the rest take over instead of standing by it.
+	if J.GetPosition(bot) <= 3 and currentTime > 8 * 60 and #bot:GetNearbyLaneCreeps(1500, true) == 0 and #nInRangeEnemy == 0 then
+		-- Winning at 0.1 means every other mode wants nothing: say why the
+		-- farm doesn't (FarmNo in mode_farm), once a minute.
+		if bot:GetActiveMode() == BOT_MODE_LANING and not J.IsInLaningPhase()
+		and currentTime - (bot._lateLaneLogT or -math.huge) > 60 then
+			bot._lateLaneLogT = currentTime
+			local why = bot._farmNo and (currentTime - (bot._farmNoT or 0) < 2) and bot._farmNo or 'farm wants it (lower than 0.1?)'
+			print('[Farm] '..botName..' idle in the laning mode after the laning stage: farm off ('..why..')')
+		end
+		return 0.1
+	end
 
 	if local_mode_laning_generic or (J.GetPosition(bot) == 1 and J.IsPosxHuman(5)) then
 		-- last hit
@@ -172,7 +285,23 @@ function GetBestDenyCreep(hCreepList)
 	return nil
 end
 
-if local_mode_laning_generic or (J.GetPosition(bot) == 1 and J.IsPosxHuman(5)) then
+-- Heroes on the replacement laning logic (Hoodwink, Elder Titan, Dark
+-- Willow, IO...) get our support logic too (harass, deny, pull): it doesn't
+-- use the engine's buggy part; the lane comes from the replacement.
+if local_mode_laning_generic and local_mode_laning_generic.GetBotTargetLane then
+	bot._laneOverrideFn = local_mode_laning_generic.GetBotTargetLane
+end
+if LanePlay.UseSupportThink(bot) then
+	-- Supports: harass, deny, leave last hits to the core, pull.
+	function Think()
+		SafeCall('LanePlay.SupportThink', LanePlay.SupportThink, bot)
+	end
+elseif LanePlay.UseCoreThink(bot) then
+	-- Cores: last hits and denies by predicted creep HP, next to the wave.
+	function Think()
+		SafeCall('LanePlay.CoreThink', LanePlay.CoreThink, bot)
+	end
+elseif local_mode_laning_generic or (J.GetPosition(bot) == 1 and J.IsPosxHuman(5)) then
 	function Think()
 		local hitCreep, moveToCreep = GetBestLastHitCreep(nEnemyCreeps)
 		if J.IsValid(hitCreep) then
@@ -269,3 +398,9 @@ function AnnounceMessages()
 		end
 	end
 end
+
+-- Per-mode timing (FunLib/prof).
+local __Prof = require(GetScriptDirectory()..'/FunLib/prof')
+if GetDesire then GetDesire = __Prof.Wrap('laning', GetDesire) end
+
+print('[Load] mode_laning_generic end')

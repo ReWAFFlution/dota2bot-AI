@@ -1,3 +1,5 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] mode_team_roam_generic start')
 local bot = GetBot()
 local botName = bot:GetUnitName()
 if bot == nil or bot:IsInvulnerable() or not bot:IsHero() or not bot:IsAlive() or not string.find(botName, "hero") or bot:IsIllusion() then return end
@@ -1673,11 +1675,14 @@ function TrySellOrDropItem()
 				local itemSlot = bot:FindItemSlot( itemName )
 				if itemSlot >= 6 and itemSlot <= 8
 				then
-					local distance = bot:DistanceFromFountain()
-					if distance <= 300 then
+					-- Sold at any shop it passes (fountain or secret shop), never
+					-- dropped: half the price back, and dropping it on the map
+					-- made Riki pick it up again in a loop (bot vs bot 9102944605).
+					local atShop = bot:DistanceFromFountain() <= 300
+					pcall(function() atShop = atShop or bot:DistanceFromSecretShop() <= 300 end)
+					pcall(function() atShop = atShop or bot:DistanceFromSideShop() <= 300 end)
+					if atShop then
 						bot:ActionImmediate_SellItem( bot:GetItemInSlot( itemSlot ))
-					elseif distance >= 3000 then
-						bot:Action_DropItem( bot:GetItemInSlot( itemSlot ), bot:GetLocation() )
 					end
 				end
 			end
@@ -1711,5 +1716,13 @@ end
 
 X.GetDesire = GetDesire
 X.Think = Think
+
+-- Per-mode timing (FunLib/prof).
+local __Prof = require(GetScriptDirectory()..'/FunLib/prof')
+if GetDesire then GetDesire = __Prof.Wrap('team_roam', GetDesire) end
+if Think then Think = __Prof.Wrap('team_roam think', Think) end
+print('[Load] mode_team_roam_generic end')
+
+
 
 return X

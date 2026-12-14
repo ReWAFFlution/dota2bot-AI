@@ -490,7 +490,74 @@ function X.GetAvailabeObserverWardSpots(bot)
 		end
 	end
 
+	-- Enemy jungle: from 5 min, an observer by each enemy camp (toward the
+	-- river) shows who farms there and where ganks come from.
+	if DotaTime() > 5 * 60 then
+		for _, spot in ipairs(X.GetEnemyJungleWardSpots()) do
+			if not X.IsOtherWardClose(spot.location, 'npc_dota_observer_wards', nVisionRadius * 1.5, true, false)
+			and not X.IsThereEnemySentry(spot.location, 1100)
+			and (spot.plant_time_obs == 0 or (DotaTime() > spot.plant_time_obs + 360))
+			and not X.IsNearEnemyTower(spot.location, 1200)
+			then
+				table.insert(availableSpots, spot)
+			end
+		end
+	end
+
 	return availableSpots
+end
+
+-- The highest passable point around `loc` (an observer on high ground sees
+-- further and is harder to find). Keeps `loc` when nothing is higher.
+function X.HighGroundNear(loc, radius)
+	if not GetHeightLevel then return loc end
+	local best, bestH = loc, IsLocationPassable(loc) and GetHeightLevel(loc) or -1
+	for _, r in ipairs({ radius * 0.5, radius }) do
+		for i = 0, 7 do
+			local a = i * math.pi / 4
+			local p = loc + Vector(math.cos(a) * r, math.sin(a) * r, 0)
+			if IsLocationPassable(p) then
+				local h = GetHeightLevel(p)
+				if h > bestH then best, bestH = p, h end
+			end
+		end
+	end
+	return best
+end
+
+local EnemyJungleSpots = nil
+function X.GetEnemyJungleWardSpots()
+	if EnemyJungleSpots then return EnemyJungleSpots end
+	EnemyJungleSpots = {}
+	local camps = GetNeutralSpawners and GetNeutralSpawners() or {}
+	for _, camp in pairs(camps) do
+		if camp and camp.location and camp.team ~= GetTeam() and camp.type ~= 'ancient' then
+			-- Step from the camp toward the map centre (river side) until passable.
+			local dir = (Vector(0, 0, 0) - camp.location)
+			dir.z = 0
+			if dir:Length2D() > 1 then
+				dir = dir / dir:Length2D()
+				-- Toward the river from the camp, then up onto the highest ground nearby.
+				for _, d in ipairs({ 450, 300, 600, 150 }) do
+					local loc = camp.location + dir * d
+					if IsLocationPassable(loc) then
+						loc = X.HighGroundNear(loc, 350)
+						table.insert(EnemyJungleSpots, { location = loc, plant_time_obs = 0, plant_time_sentry = 0 })
+						break
+					end
+				end
+			end
+		end
+	end
+	return EnemyJungleSpots
+end
+
+function X.IsNearEnemyTower(vLocation, nRadius)
+	for _, id in ipairs(nTowerList) do
+		local t = GetTower(GetOpposingTeam(), id)
+		if t ~= nil and J.GetDistance(t:GetLocation(), vLocation) < nRadius then return true end
+	end
+	return false
 end
 
 function X.GetClosestObserverWardSpot(bot, spots)
@@ -633,6 +700,21 @@ function X.GetPossibleSentryWardSpots(bot)
 		end
 	end
 
+	-- Our observers in their jungle get a sentry next to them (OpenDota
+	-- 9098678691: the support who planted a sentry with each of 12 observers
+	-- had them live their full 6 minutes; the enemy's unpaired ones by our
+	-- river were found within 70-90 s).
+	if DotaTime() > 5 * 60 then
+		for _, spot in ipairs(X.GetEnemyJungleWardSpots()) do
+			if spot.plant_time_obs > 0 and DotaTime() - spot.plant_time_obs < 360
+			and not X.IsOtherWardClose(spot.location, 'npc_dota_sentry_wards', 1200, true, false)
+			and X.IsOtherWardClose(spot.location, 'npc_dota_observer_wards', 400, true, true)
+			and not J.Site.IsLocationHaveTrueSight(spot.location) then
+				table.insert(possibleSpots, spot)
+			end
+		end
+	end
+
 	return possibleSpots
 end
 
@@ -661,7 +743,13 @@ function X.IsOtherWardClose(vLocation, sWardName, nRadius, bTeam, bCheckLifespan
         and GetUnitToLocationDistance(ward, vLocation) <= nRadius
         then
 			if bCheckLifespan then
-				if sWardName == 'item_ward_observer' and J.GetModifierTime(ward, 'modifier_item_buff_ward') >= 360/2 then
+				-- An observer with half its life or more left. The name compared
+				-- was 'item_ward_observer' while every caller passes the unit name
+				-- 'npc_dota_observer_wards', so this never held: no sentry was
+				-- ever planted next to our observers.
+				local left = 360
+				pcall(function() left = ward:GetRemainingLifespan() or 360 end)
+				if not string.find(sWardName, 'observer') or left >= 360 / 2 then
 					return true
 				end
 			else

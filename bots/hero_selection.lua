@@ -40,9 +40,12 @@ local heroUnitNames = require( GetScriptDirectory()..'/FretBots/HeroNames')
 local Customize = require(GetScriptDirectory()..'/FunLib/custom_loader')
 local okMatchupLib, HeroMatchups = pcall(require, GetScriptDirectory()..'/FunLib/aba_matchups')
 if not okMatchupLib then HeroMatchups = nil end
+local okMetaDraft, MetaDraft = pcall(require, GetScriptDirectory()..'/FunLib/meta_draft_data')
+if not okMetaDraft then MetaDraft = nil end
 HeroPositionMap = HeroPositionMap.GetHeroPositions()
 
 if GAMEMODE_TURBO == nil then GAMEMODE_TURBO = 23 end
+if GAMEMODE_CD == nil then GAMEMODE_CD = 16 end
 
 --==============================================================================
 -- Game Modes notes
@@ -87,6 +90,31 @@ local DEFAULT_WEAK_HERO_CAP = 1
 --   { type="exp",    base=0.6 }       ->  penalty = base^(weakPicked)  (more weak -> smaller)
 -- Missing params fall back to sensible defaults.
 local DEFAULT_WEAK_PENALTY = { type = "exp", base = 0.6 }
+
+-- Draft director (data: FunLib/meta_draft_data.lua). Each value can be
+-- overridden from Customize with the key in brackets.
+-- Every bot team takes 1 meta and 1 popular hero; the team facing a human also
+-- takes 1 counter to the human's hero. Counter or popular may get a second
+-- hero with this chance, checked in priority order counter -> popular; the
+-- first that rolls gets it [Second_Pick_Chance].
+local SECOND_PICK_CHANCE = 20
+-- A second meta hero, rolled on its own [Meta_Second_Chance]. A meta hero may
+-- also be a counter: one hero counts for both.
+local META_SECOND_CHANCE = 60
+-- These categories go to cores (pos 1-3) first. With this chance one meta or
+-- counter hero goes to a support slot instead and one core slot gets a free
+-- hero [Support_Swap_Chance].
+local SUPPORT_SWAP_CHANCE = 25
+-- Slots outside the quotas (mostly supports) take a hero from the position's
+-- pool of up to 40 popular heroes; with this chance a free hero that plays the
+-- position instead, however rare (Chen, Largo...) [Free_Pick_Chance].
+local FREE_PICK_CHANCE = 10
+-- Chance that the human's team adds one hero with good synergy [Synergy_Chance].
+local SYNERGY_CHANCE = 60
+-- Every hero must play the slot's position: at least 20% of its Stratz games
+-- there (MetaDraft.Positions). Heroes without Stratz data need at least this
+-- bot role weight (FunLib/aba_hero_pos_weights.lua) instead.
+local POS_FIT_MIN_WEIGHT = 50
 
 --==============================================================================
 -- State
@@ -143,6 +171,14 @@ local WeakHeroes = {
 --==============================================================================
 
 if Customize and not Customize.Enable then Customize = nil end
+
+if Customize then
+	SECOND_PICK_CHANCE = tonumber(Customize.Second_Pick_Chance) or SECOND_PICK_CHANCE
+	META_SECOND_CHANCE = tonumber(Customize.Meta_Second_Chance) or META_SECOND_CHANCE
+	SYNERGY_CHANCE     = tonumber(Customize.Synergy_Chance)     or SYNERGY_CHANCE
+	SUPPORT_SWAP_CHANCE = tonumber(Customize.Support_Swap_Chance) or SUPPORT_SWAP_CHANCE
+	FREE_PICK_CHANCE   = tonumber(Customize.Free_Pick_Chance)   or FREE_PICK_CHANCE
+end
 
 -- Per-team string name for Role.RoleAssignment keying
 local sTeamName = GetTeam() == TEAM_RADIANT and 'TEAM_RADIANT' or 'TEAM_DIRE'
@@ -341,7 +377,7 @@ function X.IsBannedHero( sHero )
 	if not sHero then return true end
 
 	-- CM bans enforced by engine
-	if (GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM) and IsCMBannedHero(sHero) then
+	if (GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM or GetGameMode() == GAMEMODE_CD) and IsCMBannedHero(sHero) then
 		return true
 	end
 
@@ -671,18 +707,448 @@ local function SelectTopWithFuzz(scored)
 	return scored[1].name
 end
 
+--==============================================================================
+-- Draft director
+--   On its first bot pick each team plans which bot slot fills which category:
+--     counter  - beats the enemy human's hero, else the enemy bots' picks
+--     meta     - meta hero for the slot's position
+--     popular  - one of the 10 most popular (non-meta) heroes of the position
+--     synergy  - optional, human's team only: good with the human's hero
+--     pool     - one of up to 40 popular heroes of the position (other slots)
+--     free     - any hero that plays the position, however rare
+--   Quotas: 1 of each of counter/meta/popular; a second meta hero with
+--   META_SECOND_CHANCE, and counter or popular may get a second hero
+--   (SECOND_PICK_CHANCE, priority counter -> popular). A meta hero may also be
+--   the counter. Quotas go
+--   to cores (pos 1-3) first; with SUPPORT_SWAP_CHANCE one meta/counter goes to
+--   a support and a core gets a free hero. Remaining slots: pool, or free with
+--   FREE_PICK_CHANCE. Heroes are drawn uniformly so the same hero doesn't show
+--   up every game, and only heroes that play the slot's position are used.
+--==============================================================================
+
+local MetaSet = {}
+if MetaDraft then
+	for _, names in pairs(MetaDraft.MetaByPosition) do
+		for _, name in ipairs(names) do MetaSet[name] = true end
+	end
+end
+
+local DraftPlan = nil -- slot index -> category, built on this team's first bot pick
+
+local function OtherTeam(team)
+	return team == TEAM_RADIANT and TEAM_DIRE or TEAM_RADIANT
+end
+
+local function SelectedHeroesOf(team, humansOnly)
+	local list = {}
+	for _, pid in pairs(GetTeamPlayers(team)) do
+		local h = GetSelectedHeroName(pid)
+		if h ~= nil and h ~= '' and (not humansOnly or not IsPlayerBot(pid)) then
+			table.insert(list, h)
+		end
+	end
+	return list
+end
+
+local function HasHumanPlayer(team)
+	for _, pid in pairs(GetTeamPlayers(team)) do
+		if not IsPlayerBot(pid) then return true end
+	end
+	return false
+end
+
+-- minWeight given = relaxed check on bot role weights only (used when a rule
+-- must be met and no hero fits strictly).
+local function FitsPosition(hero, pos, minWeight)
+	local stratz = MetaDraft and MetaDraft.Positions[hero]
+	if stratz and not minWeight then return stratz[pos] ~= nil end
+	local w = HeroPositionMap[hero]
+	return w ~= nil and (w[pos] or 0) >= (minWeight or POS_FIT_MIN_WEIGHT)
+end
+
+-- Merge per-hero lists ({name, value}) for several source heroes into one list
+-- sorted by value; a hero listed for several sources gets the values summed.
+local function MergeLists(dataTable, sourceHeroes)
+	local byName, out = {}, {}
+	for _, src in ipairs(sourceHeroes) do
+		for _, entry in ipairs(dataTable[src] or {}) do
+			local name, value = entry[1], entry[2]
+			if byName[name] then
+				byName[name].value = byName[name].value + value
+			else
+				byName[name] = { name = name, value = value }
+				table.insert(out, byName[name])
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.value > b.value end)
+	return out
+end
+
+local function RandomFrom(list)
+	if #list == 0 then return nil end
+	return list[RandomInt(1, #list)]
+end
+
+local function IsCore(pos) return pos <= 3 end
+
+-- Heroes from `names` the team can pick that play `pos` and aren't in `skip`
+-- (minWeight: relaxed role-weight check, see FitsPosition).
+local function PickableAtPos(team, names, pos, minWeight, skip)
+	local out = {}
+	for _, h in ipairs(names) do
+		if not (skip and skip[h]) and X.CanPickHero(team, h) and FitsPosition(h, pos, minWeight) then
+			table.insert(out, h)
+		end
+	end
+	return out
+end
+
+local function EntryNames(list)
+	local out = {}
+	for _, e in ipairs(list) do table.insert(out, e.name) end
+	return out
+end
+
+-- Counters to the enemy human's hero: the quota sets below keep these out of
+-- the other categories, so the counter count stays 1-2.
+local function HumanCounterNames(team)
+	return EntryNames(MergeLists(MetaDraft.Counters, SelectedHeroesOf(OtherTeam(team), true)))
+end
+
+-- Counters to everything the enemy has picked, bots too (only the human's
+-- hero was countered); the human's hero counts twice. Top 12.
+local function CounterNames(team)
+	local sources = SelectedHeroesOf(OtherTeam(team), false)
+	for _, h in ipairs(SelectedHeroesOf(OtherTeam(team), true)) do table.insert(sources, h) end
+	local names = EntryNames(MergeLists(MetaDraft.Counters, sources))
+	while #names > 12 do table.remove(names) end
+	return names
+end
+
+local AllHeroNames = {}
+for name, _ in pairs(HeroPositionMap) do table.insert(AllHeroNames, name) end
+
+-- Heroes the pool/free slots must not take, so the category quotas hold.
+local function ReservedHeroes(team, pos)
+	local set = {}
+	for h, _ in pairs(MetaSet) do set[h] = true end
+	for _, h in ipairs(HumanCounterNames(team)) do set[h] = true end
+	if IsCore(pos) then
+		for _, h in ipairs(MetaDraft.PopularByPosition[pos] or {}) do set[h] = true end
+	end
+	return set
+end
+
+-- The carry slot takes a strong carry: the position's meta heroes plus carries
+-- these bots play well (right-click fighters that scale, few micro skills).
+local BOT_STRONG_CARRIES = {
+	'npc_dota_hero_skeleton_king', 'npc_dota_hero_phantom_assassin', 'npc_dota_hero_juggernaut',
+	'npc_dota_hero_spectre', 'npc_dota_hero_luna', 'npc_dota_hero_drow_ranger', 'npc_dota_hero_medusa',
+	'npc_dota_hero_sven', 'npc_dota_hero_ursa', 'npc_dota_hero_life_stealer', 'npc_dota_hero_chaos_knight',
+	'npc_dota_hero_troll_warlord', 'npc_dota_hero_gyrocopter', 'npc_dota_hero_muerta', 'npc_dota_hero_slark',
+}
+local function StrongCarries()
+	local list, seen = {}, {}
+	for _, h in ipairs((MetaDraft and MetaDraft.MetaByPosition[1]) or {}) do
+		if not seen[h] then seen[h] = true table.insert(list, h) end
+	end
+	for _, h in ipairs(BOT_STRONG_CARRIES) do
+		if not seen[h] then seen[h] = true table.insert(list, h) end
+	end
+	return list
+end
+
+-- Heroes of a category that can go to `pos` right now.
+local function CategoryHeroes(team, cat, pos)
+	-- Counter heroes only come from the counter category, so their count stays 1-2.
+	local counterSet = {}
+	for _, h in ipairs(HumanCounterNames(team)) do counterSet[h] = true end
+	if cat == 'carry' then
+		return PickableAtPos(team, StrongCarries(), pos, nil, counterSet)
+	elseif cat == 'counter' then
+		return PickableAtPos(team, CounterNames(team), pos)
+	elseif cat == 'meta' then
+		-- A meta hero that also counters the human is fine (one hero, both).
+		return PickableAtPos(team, MetaDraft.MetaByPosition[pos] or {}, pos)
+	elseif cat == 'popular' then
+		return PickableAtPos(team, MetaDraft.PopularByPosition[pos] or {}, pos, nil, counterSet)
+	elseif cat == 'synergy' then
+		local names = EntryNames(MergeLists(MetaDraft.Synergy, SelectedHeroesOf(team, true)))
+		return PickableAtPos(team, names, pos, nil, counterSet)
+	elseif cat == 'pool' then
+		return PickableAtPos(team, MetaDraft.PoolByPosition[pos] or {}, pos, nil, ReservedHeroes(team, pos))
+	elseif cat == 'free' then
+		return PickableAtPos(team, AllHeroNames, pos, nil, ReservedHeroes(team, pos))
+	end
+	return {}
+end
+
+-- Place one category: draw a hero uniformly among all heroes of the category
+-- that fit one of `slots` (hero first, then a slot it fits), so heroes that fit
+-- many positions are not favoured. Returns the slot index used in `slots`.
+local function PlaceCategory(team, cat, slots, taken)
+	local fits, heroes = {}, {}
+	for k, s in ipairs(slots) do
+		for _, h in ipairs(CategoryHeroes(team, cat, s.pos)) do
+			if not taken[h] then
+				if not fits[h] then fits[h] = {} table.insert(heroes, h) end
+				table.insert(fits[h], k)
+			end
+		end
+	end
+	local hero = RandomFrom(heroes)
+	if not hero then return nil end
+	return RandomFrom(fits[hero]), hero
+end
+
+local function BuildDraftPlan(team, botSlots)
+	-- A counter pick for every team: to the human's hero, else to the enemy
+	-- bots' picks (decided at pick time when they haven't picked yet).
+	local order = { 'counter', 'meta', 'popular' }
+
+	-- Quotas: 1 each; a second meta hero on its own roll, then the first of
+	-- counter/popular whose roll succeeds gets a second hero.
+	local cats = {}
+	for _, cat in ipairs(order) do table.insert(cats, { cat = cat, second = false }) end
+	if RandomInt(1, 100) <= META_SECOND_CHANCE then
+		for idx, c in ipairs(cats) do
+			if c.cat == 'meta' then table.insert(cats, idx + 1, { cat = 'meta', second = true }) break end
+		end
+	end
+	for _, cat in ipairs({ 'counter', 'popular' }) do
+		if RandomInt(1, 100) <= SECOND_PICK_CHANCE then
+			for idx, c in ipairs(cats) do
+				if c.cat == cat then table.insert(cats, idx + 1, { cat = cat, second = true }) break end
+			end
+			break
+		end
+	end
+
+	local cores, supports = {}, {}
+	for _, s in ipairs(botSlots) do table.insert(IsCore(s.pos) and cores or supports, s) end
+	local plan, taken = {}, {}
+
+	-- Support swap: one meta/counter hero goes to a support and one core is
+	-- kept for a free hero.
+	local swap = nil
+	if #supports > 0 and #cores > 0 and RandomInt(1, 100) <= SUPPORT_SWAP_CHANCE then
+		local movable = {}
+		for idx, c in ipairs(cats) do
+			if c.cat == 'meta' or c.cat == 'counter' then table.insert(movable, idx) end
+		end
+		local idx = RandomFrom(movable)
+		local k, hero = PlaceCategory(team, cats[idx].cat, supports, taken)
+		if k then
+			plan[supports[k].slot] = { cat = cats[idx].cat, hero = hero }
+			taken[hero] = true
+			table.remove(supports, k)
+			table.remove(cats, idx)
+			local c = RandomInt(1, #cores)
+			plan[cores[c].slot] = { cat = 'free' }
+			table.remove(cores, c)
+			swap = true
+		end
+	end
+
+	-- The carry slot always gets a strong carry (weak carries lost games by
+	-- 20 minutes).
+	for k, c in ipairs(cores) do
+		if c.pos == 1 and not plan[c.slot] then
+			local kk, hero = PlaceCategory(team, 'carry', { c }, taken)
+			plan[c.slot] = { cat = 'carry', hero = hero }
+			if hero then taken[hero] = true end
+			table.remove(cores, k)
+			break
+		end
+	end
+
+	-- Remaining quotas: cores first, supports if no core fits.
+	for _, c in ipairs(cats) do
+		local placed = false
+		for _, slots in ipairs({ cores, supports }) do
+			local k, hero = PlaceCategory(team, c.cat, slots, taken)
+			if k then
+				plan[slots[k].slot] = { cat = c.cat, hero = hero }
+				taken[hero] = true
+				table.remove(slots, k)
+				placed = true
+				break
+			end
+		end
+		if not placed and not c.second then
+			-- Required hero with nothing fitting now (e.g. the human hasn't
+			-- picked yet): reserve a core slot and decide at pick time.
+			local slots = #cores > 0 and cores or supports
+			if #slots > 0 then
+				local k = RandomInt(1, #slots)
+				plan[slots[k].slot] = { cat = c.cat }
+				table.remove(slots, k)
+			end
+		end
+	end
+
+	-- Synergy (human's team, optional), then pool / rare free hero.
+	local rest = {}
+	for _, s in ipairs(cores) do table.insert(rest, s) end
+	for _, s in ipairs(supports) do table.insert(rest, s) end
+	if HasHumanPlayer(team) and #rest > 0 and RandomInt(1, 100) <= SYNERGY_CHANCE then
+		local k, hero = PlaceCategory(team, 'synergy', rest, taken)
+		if k then
+			plan[rest[k].slot] = { cat = 'synergy', hero = hero }
+			taken[hero] = true
+			table.remove(rest, k)
+		end
+	end
+	for _, s in ipairs(rest) do
+		plan[s.slot] = { cat = RandomInt(1, 100) <= FREE_PICK_CHANCE and 'free' or 'pool' }
+	end
+
+	local desc = {}
+	for _, s in ipairs(botSlots) do table.insert(desc, 'pos'..s.pos..'='..plan[s.slot].cat) end
+	print('[Draft] '..(team == TEAM_RADIANT and 'Radiant' or 'Dire')..' plan'..(swap and ' (support swap)' or '')..': '..table.concat(desc, ', '))
+	return plan
+end
+
+local function EnsureDraftPlan(team)
+	if DraftPlan or not MetaDraft then return end
+	local botSlots = {}
+	for i, pid in pairs(GetTeamPlayers(team)) do
+		if IsPlayerBot(pid) and GetSelectedHeroName(pid) == '' then
+			table.insert(botSlots, { slot = i, pos = Role.RoleAssignment[sTeamName][i] or i })
+		end
+	end
+	DraftPlan = BuildDraftPlan(team, botSlots)
+end
+
+-- Returns a hero for this bot slot (nil only without draft data).
+local function DirectorPick(team, slot, pos)
+	if not MetaDraft then return nil end
+	EnsureDraftPlan(team)
+	local planned = DraftPlan[slot] or { cat = 'pool' }
+	local cat = planned.cat
+	local teamName = team == TEAM_RADIANT and 'Radiant' or 'Dire'
+
+	-- The planned hero, unless someone took it meanwhile; then another hero of
+	-- the same category for this position, then the position pool, then any
+	-- hero that plays the position.
+	local pick, source = nil, cat
+	if planned.hero and X.CanPickHero(team, planned.hero) then
+		pick = planned.hero
+	else
+		pick = RandomFrom(CategoryHeroes(team, cat, pos))
+		if not pick then pick, source = RandomFrom(CategoryHeroes(team, 'pool', pos)), 'pool (fallback)' end
+		if not pick then pick, source = RandomFrom(CategoryHeroes(team, 'free', pos)), 'free (fallback)' end
+	end
+
+	if pick then print('[Draft] '..teamName..' pos '..pos..': '..source..' -> '..pick) end
+	return pick
+end
+
+--==============================================================================
+-- Captain Mode: bans and picks through the same draft (FunLib/captain_mode.lua
+-- calls these; it keeps the random choice as a fallback).
+--==============================================================================
+
+local function CMTaken(h)
+	return IsCMPickedHero(TEAM_RADIANT, h) or IsCMPickedHero(TEAM_DIRE, h) or IsCMBannedHero(h)
+end
+
+local function CMPickedOf(team)
+	local list = {}
+	for _, h in ipairs(AllHeroNames) do
+		if IsCMPickedHero(team, h) then table.insert(list, h) end
+	end
+	return list
+end
+
+local function CMFree(list)
+	local out = {}
+	for _, h in ipairs(list) do
+		if not CMTaken(h) and h ~= 'npc_dota_hero_techies'
+		and not (CaptainMode.IsTried and CaptainMode.IsTried(h)) then -- not in the CD pool
+			table.insert(out, h)
+		end
+	end
+	return out
+end
+
+-- Random among the first `n` (the list is best first).
+local function TopRandom(list, n)
+	if #list == 0 then return nil end
+	return list[RandomInt(1, math.min(n, #list))]
+end
+
+local function CMPick(pos)
+	if not MetaDraft then return nil end
+	local team = GetTeam()
+	local counterSet = {}
+	local enemyPicked = CMPickedOf(OtherTeam(team))
+	-- Carry slot: a strong carry; a counter to their picks if one is strong.
+	if pos == 1 then
+		local pick = TopRandom(CMFree(PickableAtPos(team, StrongCarries(), pos)), 6)
+		if pick then print('[Draft] CM pos 1: carry -> '..pick) return pick end
+	end
+	-- Counter to what they picked (best counter value first), half of the time.
+	if #enemyPicked > 0 and RandomInt(1, 100) <= 50 then
+		local counters = CMFree(PickableAtPos(team, EntryNames(MergeLists(MetaDraft.Counters, enemyPicked)), pos))
+		local pick = TopRandom(counters, 3)
+		if pick then print('[Draft] CM pos '..pos..': counter -> '..pick) return pick end
+	end
+	for _, cat in ipairs({ 'meta', 'popular', 'pool', 'free' }) do
+		local list = {}
+		if cat == 'meta' then list = MetaDraft.MetaByPosition[pos] or {}
+		elseif cat == 'popular' then list = MetaDraft.PopularByPosition[pos] or {}
+		elseif cat == 'pool' then list = MetaDraft.PoolByPosition[pos] or {}
+		else list = AllHeroNames end
+		local pick = RandomFrom(CMFree(PickableAtPos(team, list, pos, nil, counterSet)))
+		if pick then print('[Draft] CM pos '..pos..': '..cat..' -> '..pick) return pick end
+	end
+	return nil
+end
+
+local function CMBan()
+	if not MetaDraft then return nil end
+	local team = GetTeam()
+	-- What counters our picks, then the strongest meta heroes.
+	local ourPicked = CMPickedOf(team)
+	if #ourPicked > 0 then
+		local threats = CMFree(EntryNames(MergeLists(MetaDraft.Counters, ourPicked)))
+		local ban = TopRandom(threats, 2)
+		if ban then print('[Draft] CM ban (counters our picks): '..ban) return ban end
+	end
+	local meta = {}
+	for pos = 1, 5 do
+		for _, h in ipairs(MetaDraft.MetaByPosition[pos] or {}) do table.insert(meta, h) end
+	end
+	local ban = RandomFrom(CMFree(meta))
+	if ban then print('[Draft] CM ban (meta): '..ban) end
+	return ban
+end
+
+if CaptainMode and CaptainMode.SetDraftHooks then
+	CaptainMode.SetDraftHooks({ pick = CMPick, ban = CMBan })
+end
+
 local function PickHeroForBotSlot(i, id)
 	local team = TeamOfPlayer(id)
 	local rolePool = tSelectPoolList[i]
 	local preselect = sSelectList[i]
+	local pos = Role.RoleAssignment[sTeamName][i] or i
 
 	-- Default to preselect for variety path; can be overridden below
 	local pick = preselect
 
-	-- Use matchup data most of the time unless user forced picks
-	if not X.IsInCustomizedPicks(preselect) and RandomInt(1, 5) >= 1 then
+	local directed = nil
+	if not X.IsInCustomizedPicks(preselect) then
+		directed = DirectorPick(team, i, pos)
+	end
+	if directed then
+		pick = directed
+	-- Without draft data: matchup logic unless user forced picks
+	elseif not X.IsInCustomizedPicks(preselect) and RandomInt(1, 5) >= 1 then
 		local enemyNames = GetEnemyHeroNames()
-		local scored = ScoreCandidatesForTeam(team, rolePool, enemyNames, i)
+		local scored = ScoreCandidatesForTeam(team, rolePool, enemyNames, pos)
 
 		local teamName = (team == TEAM_RADIANT and 'Radiant' or 'Dire')
 		print('==== top 5 heroes for team: '..teamName..' pos: '..i..' id: '..id..' ====')
@@ -938,7 +1404,7 @@ end
 --==============================================================================
 
 function Think()
-	if GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM then
+	if GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM or GetGameMode() == GAMEMODE_CD then
 		CaptainMode.CaptainModeLogic(SupportedHeroes);
 		CaptainMode.AddToList();
 	elseif GetGameMode() == GAMEMODE_1V1MID then
@@ -1036,7 +1502,7 @@ function UpdateLaneAssignments()
 		return OneVoneLaneAssignment
 	end
 
-	if GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM then
+	if GetGameMode() == GAMEMODE_CM or GetGameMode() == GAMEMODE_REVERSE_CM or GetGameMode() == GAMEMODE_CD then
 		tLaneAssignList[team] = CaptainMode.CMLaneAssignment(Role.RoleAssignment, userSwitchedRole)
 	end
 

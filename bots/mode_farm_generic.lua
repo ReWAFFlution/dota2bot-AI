@@ -1,8 +1,12 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] mode_farm_generic start')
 if GetBot():IsInvulnerable() or not GetBot():IsHero() or not string.find(GetBot():GetUnitName(), "hero") or GetBot():IsIllusion() then
 	return;
 end
 
 local Utils = require( GetScriptDirectory()..'/FunLib/utils' )
+local Objectives = require(GetScriptDirectory()..'/FunLib/objectives')
+local FarmPlan = require(GetScriptDirectory()..'/FunLib/farm_plan') -- safe camp with the best gold/s
 local Version = require(GetScriptDirectory()..'/FunLib/version')
 local Localization = require( GetScriptDirectory()..'/FunLib/localization' )
 local Customize = require( GetScriptDirectory()..'/Customize/general' )
@@ -54,11 +58,64 @@ local runMode = false;
 
 if bot.farmLocation == nil then bot.farmLocation = bot:GetLocation() end
 
+-- Why the farm wants nothing (the last zero, with its time): the laning
+-- mode reports it when it wins after the laning stage with nothing to do
+-- (Troll and Pangolier stood 5 s in it at desire 0.10-0.11 at 31-35 min,
+-- 9106279973).
+local function FarmNo(why)
+	bot._farmNo, bot._farmNoT = why, DotaTime()
+	return BOT_MODE_DESIRE_NONE
+end
+
 function GetDesire()
+	if FarmPlan.NoteLife then pcall(FarmPlan.NoteLife, bot) end
+	-- Losing to the camp itself: out (ancients nearly killed Arc Warden).
+	if J.GetHP(bot) < 0.35 and #bot:GetNearbyNeutralCreeps(600) > 0 and bot:WasRecentlyDamagedByCreep(1.5) then
+		return BOT_MODE_DESIRE_NONE
+	end
 	-- local cacheKey = 'GetFarmDesire'..tostring(bot:GetPlayerID())
 	-- local cachedVar = J.Utils.GetCachedVars(cacheKey, 0.4)
 	-- if DotaTime() > 30 and cachedVar ~= nil then return cachedVar end
 	local res = GetDesireHelper()
+	-- A camp we started: finish it (up to 12 s) unless an enemy hero is near.
+	-- Slark hit a camp at 15:24, a push took over and he walked off, the camp
+	-- half dead behind him (bot vs bot 9104356633).
+	if bot:GetActiveMode() == BOT_MODE_FARM and J.GetHP(bot) > 0.4 then
+		local started = false
+		for _, n in pairs(bot:GetNearbyNeutralCreeps(500)) do
+			if J.IsValid(n) and n:GetHealth() < n:GetMaxHealth() then started = true break end
+		end
+		local t = DotaTime()
+		if started then
+			bot._campHoldT = bot._campHoldT or t
+			-- Not while chased: hit by a hero in the last 4 s, or one seen
+			-- within 1600 in the last 3 s (fog too) - the hold kept a fleeing
+			-- Gyrocopter in a camp next to Puck (9105560137, 24:35).
+			local chased = bot:WasRecentlyDamagedByAnyHero(4.0)
+			if not chased then
+				for _, pid in pairs(GetTeamPlayers(GetOpposingTeam())) do
+					if IsHeroAlive(pid) then
+						local info = GetHeroLastSeenInfo(pid)
+						local d = info and info[1]
+						if d and d.time_since_seen < 3 and GetUnitToLocationDistance(bot, d.location) < 1600 then chased = true break end
+					end
+				end
+			end
+			if t - bot._campHoldT < 12 and not chased and #J.GetNearbyHeroes(bot, 1200, true, BOT_MODE_NONE) == 0 then
+				res = math.max(res, 0.8)
+			end
+		else
+			bot._campHoldT = nil
+		end
+	else
+		bot._campHoldT = nil
+	end
+	-- At an open enemy tower (split push): hit the tower, not the camp next to it.
+	if Objectives.SplitPushing(bot) then res = math.min(res, 0.6) end
+	-- Team siege (team plan): the cores come out of the jungle.
+	local TS = TeamPlanState and TeamPlanState[GetTeam()]
+	if TS and TS.phase == 'siege' and TS.siegeAll and J.GetHP(bot) >= 0.3
+	and not (Objectives.CarryFarming and Objectives.CarryFarming(bot)) then res = math.min(res, 0.6) end
 	-- J.Utils.SetCachedVars(cacheKey, res)
 	return res
 end
@@ -74,7 +131,7 @@ function GetDesireHelper()
     J.Utils['GameStates'] = J.Utils['GameStates'] or {}
     J.Utils['GameStates']['defendPings'] = J.Utils['GameStates']['defendPings'] or { pingedTime = GameTime() }
     if GameTime() - J.Utils['GameStates']['defendPings'].pingedTime <= 5.0 then
-		return BOT_MODE_DESIRE_NONE
+		return FarmNo('defend ping')
 	end
 
 	if bot:IsAlive()
@@ -82,6 +139,7 @@ function GetDesireHelper()
 		if runTime ~= 0
 			and DotaTime() < runTime + shouldRunTime
 		then
+			bot._runUntil = runTime + shouldRunTime -- the mode report shows it as "run"
 			return BOT_MODE_DESIRE_ABSOLUTE * 1.1;
 		else
 			runTime = 0;
@@ -97,8 +155,39 @@ function GetDesireHelper()
 				preferedCamp = nil;
 				bot:Action_ClearActions(true);
 			end
+			bot._runUntil = runTime + shouldRunTime
 			return BOT_MODE_DESIRE_ABSOLUTE * 1.1;
 		end
+	end
+
+	-- Supports don't farm (jungle camps or lanes): pushing, wards and fights
+	-- are their jobs (FunLib/team_plan.lua).
+	-- Not while being chased: hit by a hero in the last 4 s, or low with
+	-- enemies around lately (Bristleback stopped in a camp, low, chased).
+	-- Chased, not just hit once: a hero's hit in the last 1.5 s with that
+	-- hero (or another) still within 1000, or any hit in 4 s under 60% HP.
+	-- One Mirana arrow switched the farm off for 4 s every time and the
+	-- laning/retreat modes took the cores (Muerta 14-20% "laning" at 15-25
+	-- min, 6k at 25:00, 9105761054).
+	if bot:WasRecentlyDamagedByAnyHero(4.0) then
+		local nearHero = #J.GetNearbyHeroes(bot, 1000, true, BOT_MODE_NONE) > 0
+		if (bot:WasRecentlyDamagedByAnyHero(1.5) and nearHero) or J.GetHP(bot) < 0.6 then
+			return FarmNo('chased (hit by a hero, low or one near)')
+		end
+	end
+	if J.GetHP(bot) < 0.4 then
+		for _, pid in pairs(GetTeamPlayers(GetOpposingTeam())) do
+			if IsHeroAlive(pid) then
+				local info = GetHeroLastSeenInfo(pid)
+				local d = info and info[1]
+				if d and d.time_since_seen < 5 and GetUnitToLocationDistance(bot, d.location) < 2000 then return FarmNo('under 40% HP, an enemy seen near') end
+			end
+		end
+	end
+	-- Supports never farm camps: they push lanes, ward and fight (late game
+	-- too; they went to the jungle after 30:00 instead of pushing).
+	if J.GetPosition(bot) >= 4 then
+		return FarmNo('support')
 	end
 
 	if not bInitDone
@@ -117,17 +206,21 @@ function GetDesireHelper()
 
 	-- Early exits first (cheap checks before expensive queries)
     if not bAlive
-	or J.IsInLaningPhase()
+	or (J.IsInLaningPhase() and J.GetPosition(bot) >= 4)
 	or (J.IsDoingRoshan(bot) and bNotClone)
 	or (J.IsDoingTormentor(bot) and bNotClone)
     or DotaTime() < 50
+    -- Those modes keep the bot only while they really want it: "> 0" made a
+    -- retreat at 0.15 unbeatable (farm 0 against it, so it stayed the winner)
+    -- - cores 15-25% in retreat, Spectre 27% "laning" at 25-30 min with
+    -- farm the loser, 7.3k at 30:00 (bot vs bot 9105791662).
     or ((botActiveMode == BOT_MODE_SECRET_SHOP
 		or botActiveMode == BOT_MODE_RUNE
 		or botActiveMode == BOT_MODE_WARD
 		or botActiveMode == BOT_MODE_RETREAT
-		or botActiveMode == BOT_MODE_OUTPOST) and botActiveModeDesire > 0)
+		or botActiveMode == BOT_MODE_OUTPOST) and botActiveModeDesire > 0.4)
     then
-        return BOT_MODE_DESIRE_NONE
+        return FarmNo('rune/shop/ward/retreat/outpost mode on')
     end
 
 	-- Expensive queries (only after early exits)
@@ -143,12 +236,17 @@ function GetDesireHelper()
     local nAliveEnemyCount = J.GetNumOfAliveHeroes(true)
 	local nAliveAllyCount  = J.GetNumOfAliveHeroes(false)
 
-	if (#nInRangeAlly_tormentor >= 2 and bot.tormentor_state == true)
-    or (#nInRangeAlly_roshan >= 2 and bRoshanAlive and bNotClone)
+	-- The team at Roshan or the Tormentor stops the farm of those near
+	-- (within 4000), not every core on the map (two allies passing the pit
+	-- switched everyone's farm off).
+	local nearPit = GetUnitToLocationDistance(bot, J.GetCurrentRoshanLocation()) < 4000
+	local nearTorm = GetUnitToLocationDistance(bot, vTormentorLocation) < 4000
+	if (#nInRangeAlly_tormentor >= 2 and bot.tormentor_state == true and nearTorm)
+    or (#nInRangeAlly_roshan >= 2 and bRoshanAlive and bNotClone and nearPit)
     or (nAliveEnemyCount <= 1 and nAliveAllyCount >= 2)
     or (J.DoesTeamHaveAegis() and J.IsLateGame() and nAliveAllyCount >= 4)
     then
-        return BOT_MODE_DESIRE_NONE
+        return FarmNo('team at Roshan/Tormentor, enemies dead or Aegis')
     end
 	
 	if teamPlayers == nil then teamPlayers = GetTeamPlayers(GetTeam()) end
@@ -160,7 +258,7 @@ function GetDesireHelper()
 	if X.IsUnitAroundLocation(GetAncient(GetTeam()):GetLocation(), 3000) 
 	-- and aliveAllyCount >= aliveEnemyCount
 	then
-		return BOT_MODE_DESIRE_NONE;
+		return FarmNo('enemies at our ancient');
 	end
 	
 	sec = math.floor(DotaTime()) % 60;
@@ -180,15 +278,26 @@ function GetDesireHelper()
 	
 	availableCamp = J.Role['availableCampTable'];
 
+	-- Laning stage: only a camp between waves (cores), else the lane.
+	if J.IsInLaningPhase() then
+		local camp = FarmPlan.BetweenWaves(bot, availableCamp)
+		if camp then preferedCamp = camp bot._farmBranch = 'between_waves' return 0.5 end
+		return FarmNo('laning stage, no camp between waves')
+	end
+
     local nEnemyHeroes = J.GetEnemiesNearLoc(bot:GetLocation(), 1600)
     if #nEnemyHeroes > 0 then
-		if not bWeAreStronger then
-			return BOT_MODE_DESIRE_NONE
-		end
+		-- Who kills whom (FunLib/objectives.lua) instead of "are we stronger"
+		-- by heads and levels: farm on unless they can kill us within 4 s
+		-- and we don't kill first (WK stayed off his creeps next to a weak LC).
+		local c = Objectives.Combat(bot)
+		if c and c.retreat then return FarmNo('fight check: retreat') end
+		if c and c.ttkThem <= 4 and c.ttkUs > c.ttkThem then return FarmNo('fight check: they kill us first') end
+		if not c and not bWeAreStronger then return FarmNo('enemies near, not stronger') end
 
 		for _, enemy in ipairs(nEnemyHeroes) do
-			if J.IsValidHero(enemy) and enemy:GetAttackTarget() == bot then
-				return BOT_MODE_DESIRE_NONE
+			if J.IsValidHero(enemy) and enemy:GetAttackTarget() == bot and J.GetHP(bot) < 0.5 then
+				return FarmNo('an enemy hits us under 50%')
 			end
 		end
     end
@@ -206,10 +315,17 @@ function GetDesireHelper()
 		end
 	end
 
+    -- Allies on an enemy hero next to us: the farm waits for the fight -
+    -- only with an enemy there and the fight within 1200 of us (we join
+    -- it). "No enemy there" passed the count (1 + 1 >= 0) and a bot 1600
+    -- away stood in the laning mode instead: 20 of 64 late laning idles by
+    -- 30:00 of 9106490293.
     if #nAllyHeroes_attacking > 0 then
-        local nInRangeEnemy = J.GetEnemiesNearLoc(J.GetCenterOfUnits(nAllyHeroes_attacking), 1200)
-        if #nAllyHeroes_attacking + 1 >= #nInRangeEnemy then
-            return BOT_MODE_DESIRE_NONE
+        local center = J.GetCenterOfUnits(nAllyHeroes_attacking)
+        local nInRangeEnemy = J.GetEnemiesNearLoc(center, 1200)
+        if #nInRangeEnemy >= 1 and #nAllyHeroes_attacking + 1 >= #nInRangeEnemy
+        and GetUnitToLocationDistance(bot, center) < 1200 then
+            return FarmNo('allies fighting near')
         end
     end
 
@@ -222,7 +338,7 @@ function GetDesireHelper()
                 if J.IsValidHero(enemy)
                 and (J.IsChasingTarget(enemy, bot) or enemy:GetAttackTarget() == member and J.GetHP(member) < 0.4)
                 then
-                    return BOT_MODE_DESIRE_NONE
+                    return FarmNo('an ally is chased near')
                 end
             end
 		end
@@ -231,7 +347,7 @@ function GetDesireHelper()
     local vTeamFightLocation = J.GetTeamFightLocation(bot)
     if vTeamFightLocation ~= nil and GetUnitToLocationDistance(bot, vTeamFightLocation) < 2500 then
         if bot:GetLevel() >= 18 or not J.IsCore(bot) then
-            return BOT_MODE_DESIRE_NONE
+            return FarmNo('team fight near')
         end
     end
 
@@ -247,7 +363,7 @@ function GetDesireHelper()
                     if (J.IsRoshan(hTarget) and J.GetHP(hTarget) < 0.4)
                     or (botActiveMode == BOT_MODE_ITEM)
                     then
-						if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp) end
+						if preferedCamp == nil then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan) end
                         return RemapValClamped(J.GetHP(bot), 0.2, 0.7, BOT_MODE_DESIRE_MODERATE, BOT_MODE_DESIRE_VERYHIGH)
 					end
                 end
@@ -268,7 +384,7 @@ function GetDesireHelper()
                     if (J.IsRoshan(hTarget) and J.GetHP(hTarget) < 0.25)
                     or (botActiveMode == BOT_MODE_ITEM)
                     then
-						if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp) end
+						if preferedCamp == nil then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan) end
                         return RemapValClamped(J.GetHP(bot), 0.2, 0.7, BOT_MODE_DESIRE_MODERATE, BOT_MODE_DESIRE_VERYHIGH)
                     end
                 end
@@ -277,7 +393,7 @@ function GetDesireHelper()
     end
 	
 	if J.DoesTeamHaveAegis() and nAliveAllyCount >= 4 then
-		return BOT_MODE_DESIRE_NONE;
+		return FarmNo('team has the Aegis');
 	end
 		
 	if DotaTime() > countTime + countCD
@@ -309,13 +425,11 @@ function GetDesireHelper()
 		end
 	
 	end
-	if allyKills > enemyKills + 20 and nAliveAllyCount >= 4
-	then return BOT_MODE_DESIRE_NONE; end
-
-	local nAlliesCount = J.GetAllyCount(bot,1400);
-	if nAlliesCount >= 4
-	   or (bot:GetLevel() >= 23 and nAlliesCount >= 3)
-	   or GetRoshanDesire() > BOT_MODE_DESIRE_VERYHIGH
+	-- No "20 kills ahead: no farm" and no "4 allies within 1400: no farm for
+	-- 3 s" any more: the team's calls take the cores when it has a plan
+	-- (0.85+), and the free time is farm (a winning team stood grouped
+	-- with nothing to push). Only the team's Roshan stops it here.
+	if GetRoshanDesire() > BOT_MODE_DESIRE_VERYHIGH
 	then
 		local nNeutrals = bot:GetNearbyNeutralCreeps( bot:GetAttackRange() ); 
 		if #nNeutrals == 0 
@@ -326,7 +440,7 @@ function GetDesireHelper()
 
     local hItem = J.IsItemAvailable('item_hand_of_midas')
     if J.IsInAllyArea(bot) and J.CanCastAbility(hItem) then
-        if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp) end;
+        if preferedCamp == nil then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan) end;
         return RemapValClamped(J.GetHP(bot), 0.2, 0.7, BOT_MODE_DESIRE_MODERATE, BOT_MODE_DESIRE_VERYHIGH)
     end
 
@@ -342,7 +456,7 @@ function GetDesireHelper()
 		end
 	end
 
-	if teamTime > DotaTime() - 3.0 then return BOT_MODE_DESIRE_NONE end
+	if teamTime > DotaTime() - 3.0 then return FarmNo('team time (defense/Roshan)') end
 
 	local aAliveCount = J.GetNumOfAliveHeroes(false)
     local eAliveCount = J.GetNumOfAliveHeroes(true)
@@ -355,8 +469,11 @@ function GetDesireHelper()
 	then
 		if (beHighFarmer or (beNormalFarmer and J.IsMidGame()) or J.IsLateGame() or bot:GetNetWorth() >= 15000) then
 			if bot:GetActiveMode() == BOT_MODE_ASSEMBLE then assembleTime = DotaTime() end
-			if DotaTime() - assembleTime < 15.0 then return BOT_MODE_DESIRE_NONE end
-			if J.IsTeamActivityCount(bot, 3)	then return BOT_MODE_DESIRE_NONE end
+			if DotaTime() - assembleTime < 15.0 then return FarmNo('assemble') end
+			-- No "allies together, so no farm": the team plan calls the cores
+			-- to a fight (finish/siege desires 0.85-0.95, hunts); otherwise
+			-- they farm (PA stood in a top camp 15:10-15:45 at "retreat 0.13"
+			-- while three allies finished at mid, bot vs bot 9105560137).
 		end
 	end
 
@@ -365,14 +482,33 @@ function GetDesireHelper()
 	local nFarmRampStart = J.IsModeTurbo() and 8 * 60 or 10 * 60
 	local nFarmRampEnd   = J.IsModeTurbo() and 14 * 60 or 20 * 60
 	local nFarmCap = RemapValClamped(DotaTime(), nFarmRampStart, nFarmRampEnd, 0.3, 0.6)
+	-- Cores farm unless the team calls them: the team plan's calls are 0.85+
+	-- (finish/siege pushes, defend assignments 0.88), and a 0.3-0.5 cap lost
+	-- to every default push/defend/roam desire - carries farmed 35-50% of the
+	-- time, 126-334 gold/min, PA 10k and Gyrocopter 7.6k at 30:00 (bot vs
+	-- bot 9105560137).
+	local pos = J.GetPosition(bot)
+	if pos == 1 then nFarmCap = RemapValClamped(DotaTime(), nFarmRampStart, nFarmRampEnd, 0.55, 0.7)
+	elseif pos == 2 then nFarmCap = RemapValClamped(DotaTime(), nFarmRampStart, nFarmRampEnd, 0.5, 0.65)
+	elseif pos == 3 then nFarmCap = RemapValClamped(DotaTime(), nFarmRampStart, nFarmRampEnd, 0.45, 0.6) end
 
+	-- The planner below (wave or camp by gold per second, safety, route) ran
+	-- only before 30:00 (IsLateGame), under a 6k networth lead and while
+	-- IsTimeToFarm (cores under level 20 / 16k...): after that the cores got
+	-- the fallback at the end, desire 0.25, and lost to every push and roam
+	-- - Spectre farmed 186-301 gold/min at 35-45 min in 9105791662, its
+	-- "wave 100%" a label left from 30:00. Now it runs for every core out of
+	-- the laning stage; a hero that "has its items" (not IsTimeToFarm) or a
+	-- late game farms at a lower cap (0.5), so the team's calls (0.85+) and
+	-- the default pushes and defenses take it, and the free time is farm.
+	local bTimeToFarm = J.Site.IsTimeToFarm(bot)
+	local bCoreFree = pos <= 3 and not J.IsInLaningPhase() and DotaTime() < 90 * 60
+	if not bTimeToFarm or J.IsLateGame() then nFarmCap = math.min(nFarmCap, 0.5) end
 	if GetGameMode() ~= GAMEMODE_MO
-	and J.Site.IsTimeToFarm(bot)
+	and (bTimeToFarm or bCoreFree)
 	and not J.IsDefending(bot)
 	and (bot:GetUnitName() ~= 'npc_dota_hero_lone_druid_bear' or (bot:HasScepter() and not J.IsValid(LoneDruid.hero)))
 	and (DotaTime() > 8 * 60 or bot:GetLevel() >= 8 or ( bot:GetAttackRange() < 220 and bot:GetLevel() >= 6 ))
-	and networthAdvantage < 6000
-	and not J.IsLateGame()
 	then
 		if J.GetDistanceFromEnemyFountain(bot) > 4000
 		then
@@ -388,53 +524,148 @@ function GetDesireHelper()
 		if #hLaneCreepList > 0
 		then
 			bot.farmLocation = J.GetCenterOfUnits(hLaneCreepList)
+			bot._farmBranch = 'wave'
 			return Min(RemapValClamped(J.GetHP(bot), 0.2, 0.7, 0.4, BOT_MODE_DESIRE_HIGH), nFarmCap)
 		else
 			-- Early game: prefer lane farming over jungle
 			-- Lane creeps give more gold/XP per minute than jungle camps,
 			-- especially before the bot has farming items.
-			local bEarlyGame = (J.IsModeTurbo() and DotaTime() < 18 * 60 or DotaTime() < 25 * 60)
-				and bot:GetNetWorth() < 15000
-			local nDeaths = GetHeroDeaths(bot:GetPlayerID())
+			-- Waves stay the main farm until the core has its items: match
+			-- 9102024904, after 20:00 the cores farmed camps only, 280 g/min
+			-- (waves 800 g/min at 15:00), and ended 30:00 on 7.6k. The front
+			-- itself is checked for a pick-off below.
+			-- Waves at any time and networth (they were off after 40:00 or 20k):
+			-- the gold-per-second comparison with the camps decides, and a
+			-- wave in their half is checked for a pick-off.
+			local bEarlyGame = true
 
-			if bEarlyGame and nDeaths < 5 then
-				-- Find the closest safe lane front to farm
-				local bestLane = nil
-				local bestDist = 99999
+			-- The lane and camp comparison is cached 0.5 s per bot: farm was the
+			-- heaviest mode once it ran all game (0.6-0.8 ms a call, up to 8 ms,
+			-- 30-50 calls over 2 ms per 5 min, 9106279973).
+			local pc = bot._farmPlanCache
+			local cached = pc and DotaTime() - pc.t < 0.5 and DotaTime() >= pc.t
+			if bEarlyGame and cached then
+				if pc.lane then
+					bot.farmLocation = GetLaneFrontLocation(GetTeam(), pc.lane, 0)
+					bot._farmBranch = 'front'
+					return Min(RemapValClamped(J.GetHP(bot), 0.2, 0.7, 0.35, BOT_MODE_DESIRE_HIGH), nFarmCap)
+				end
+				if pc.camp then preferedCamp = pc.camp end
+			end
+			if bEarlyGame and not cached then
+				-- The best wave by gold per second (walk + clear), our own lane
+				-- first by a bit; never a lane another of our cores is farming
+				-- (MK walked to mid and took SF's creeps), nor a risky front.
+				local bestLane, bestRate = nil, 0
 				for _, lane in pairs({LANE_TOP, LANE_MID, LANE_BOT}) do
 					local laneFront = GetLaneFrontLocation(GetTeam(), lane, 0)
-					local dist = GetUnitToLocationDistance(bot, laneFront)
 					local nEnemiesAtLane = J.GetEnemiesNearLoc(laneFront, 1400)
-					-- Only consider safe lanes (no enemies or we're stronger)
-					if #nEnemiesAtLane == 0 and dist < bestDist then
-						bestDist = dist
-						bestLane = lane
+					local bTaken = false
+					for i = 1, 5 do
+						local m = GetTeamMember(i)
+						if m and m ~= bot and m:IsAlive() and J.GetPosition(m) <= 3 and m:GetAssignedLane() == lane
+						and GetUnitToLocationDistance(m, laneFront) < 2500 then
+							bTaken = true
+						end
+					end
+					local risky = Objectives and Objectives.PickoffRisk and Objectives.PickoffRisk(bot, laneFront, false)
+					local committed = Objectives and Objectives.CommittedLane and Objectives.CommittedLane(bot)
+					if committed and committed ~= lane then risky = true end
+					local danger = FarmPlan.LaneDanger and FarmPlan.LaneDanger(bot, lane, laneFront) or 1
+					if #nEnemiesAtLane == 0 and not bTaken and not risky and danger > 0 then
+						local wr, wFront, seen = FarmPlan.WaveRate(bot, lane)
+						local r = wr * danger
+						-- A wave with a camp next to it: the next step counts.
+						if r > 0 and FarmPlan.RouteBonus then r = r + FarmPlan.RouteBonus(bot, wFront) * danger end
+						if lane == bot:GetAssignedLane() then r = r * 1.15 end
+						-- Stick to the lane picked: Weaver switched 1 -> 3 -> 2 -> 1
+						-- in five minutes for 1-2 gold/s more on paper, walked
+						-- across the map each time ("front" 42% of the farm time,
+						-- 198 g/min, bot vs bot 9103068510). Another lane only
+						-- for 1.6x, and not within 60 s.
+						-- (A wave there to farm, not one to wait for: the boost kept
+						-- the bots waiting at an empty front.)
+						if seen and lane == bot._farmLane and DotaTime() - (bot._farmLaneT or -math.huge) < 120 then
+							r = r * (DotaTime() - bot._farmLaneT < 60 and 3 or 1.6)
+						end
+						if r > bestRate then bestLane, bestRate = lane, r end
 					end
 				end
 
+				-- A camp only when its gold per second beats the wave's (each
+				-- counts its own walk, so the next camp next door wins after a
+				-- camp, and the wave wins once it is the closer gold).
+				local nearCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan)
+				local campRate = nearCamp and nearCamp.cattr and FarmPlan.CampRate(bot, nearCamp.cattr) or 0
+				if campRate > 0 and FarmPlan.RouteBonus then campRate = campRate + FarmPlan.RouteBonus(bot, nearCamp.cattr.location, nearCamp.cattr) end
+				if nearCamp and (not bestLane or campRate > bestRate) then
+					preferedCamp = nearCamp
+					bestLane = nil
+				end
+				-- A camp we already hit is finished first: Gyrocopter hit a camp,
+				-- left it for a wave worth more on paper, then walked back
+				-- (bot vs bot 9105159777).
+				if bestLane and preferedCamp and preferedCamp.cattr and preferedCamp.cattr.location
+				and GetUnitToLocationDistance(bot, preferedCamp.cattr.location) < 900 then
+					for _, n in pairs(bot:GetNearbyNeutralCreeps(700)) do
+						if J.IsValid(n) and n:GetHealth() < n:GetMaxHealth() then bestLane = nil break end
+					end
+				end
+				bot._farmPlanCache = { t = DotaTime(), lane = bestLane, rate = bestRate, camp = (not bestLane) and preferedCamp or nil }
+				if bestLane and DotaTime() - (bot._waveLogT or -math.huge) > 60 then
+					bot._waveLogT = DotaTime()
+					print(string.format('[Farm] %s -> wave in lane %d (%.1f gold/s, best camp %.1f)', bot:GetUnitName(), bestLane, bestRate, campRate))
+				end
 				if bestLane then
 					local laneFront = GetLaneFrontLocation(GetTeam(), bestLane, 0)
 					bot.farmLocation = laneFront
+					bot._farmBranch = 'front'
+					if bot._farmLane ~= bestLane or DotaTime() - (bot._farmLaneT or -math.huge) > 120 then
+						bot._farmLane, bot._farmLaneT = bestLane, DotaTime()
+					end
 					return Min(RemapValClamped(J.GetHP(bot), 0.2, 0.7, 0.35, BOT_MODE_DESIRE_HIGH), nFarmCap)
 				end
 			end
 
-			-- Late game or dangerous lanes: farm jungle camps
-			if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp);end
+			-- Late game or dangerous lanes: farm jungle camps. (A camp kept from
+			-- the laning stage is re-checked, not followed blindly.)
+			bot._farmBranch = 'camp'
+			if preferedCamp == nil or FarmPlan.IsEmpty(preferedCamp.cattr) or not FarmPlan.IsSafe(bot, preferedCamp.cattr) then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan);end
 
 			if preferedCamp ~= nil then
 				-- Don't farm a camp where an ally is already farming
+				-- An ally already farms it: the next camp, not no farm (10 of 52
+				-- late laning idles by 40:00 of 9113222904 were this).
 				local nCampAllies = J.GetAlliesNearLoc(preferedCamp.cattr.location, 800)
 				for _, ally in pairs(nCampAllies) do
 					if ally ~= bot and J.IsValidHero(ally) and not ally:IsIllusion()
 					and J.IsFarming(ally) then
-						return BOT_MODE_DESIRE_NONE
+						if FarmPlan.ClaimFor then FarmPlan.ClaimFor(ally, preferedCamp.cattr) end
+						local other = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan)
+						if other and other.cattr ~= preferedCamp.cattr then
+							preferedCamp = other
+							break
+						end
+						return FarmNo('an ally farms that camp')
 					end
 				end
 
-				if not J.Site.IsModeSuitableToFarm(bot)
+				-- The laning mode after the laning stage doesn't block the farm:
+				-- it wins at 0.1 only because the farm wants nothing, and the
+				-- farm wanted nothing because the bot was in the laning mode -
+				-- 19 of 33 late laning idles by 20:00 of 9106490293.
+				-- Nor any weak mode (under 0.3): Luna still had "mode not suitable
+				-- to farm" idles at 15-20 min of 9106787501 with a weak team_roam
+				-- or defend on.
+				local laningLock = (bot:GetActiveMode() == BOT_MODE_LANING and not J.IsInLaningPhase())
+					or (not J.IsInLaningPhase() and bot:GetActiveModeDesire() < 0.3)
+					-- The farm mode itself: under level 8 IsModeSuitableToFarm turned the
+					-- active farm off every other frame - CK and SK (level 7 at 18:00 of
+					-- 9141863817) flipped farm>laning with "mode 17 at 0.68".
+					or bot:GetActiveMode() == BOT_MODE_FARM
+				if not J.Site.IsModeSuitableToFarm(bot) and not laningLock
 				then
-					return BOT_MODE_DESIRE_NONE;
+					return FarmNo(string.format('mode not suitable to farm: mode %d at %.2f, level %d', bot:GetActiveMode(), bot:GetActiveModeDesire(), bot:GetLevel()));
 				elseif bot:GetHealth() <= 200
 					then
 						teamTime = DotaTime();
@@ -452,12 +683,13 @@ function GetDesireHelper()
 	end
 
 	if not J.IsInLaningPhase() and (bCore or J.IsLateGame() or bot:GetLevel() >= 18) then
+		bot._farmBranch = 'fallback'
 		hLaneCreepList = bot:GetNearbyLaneCreeps(1600, true)
-		if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp) end
+		if preferedCamp == nil then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan) end
 		return Min(BOT_MODE_DESIRE_LOW, nFarmCap)
 	end
 
-	return BOT_MODE_DESIRE_NONE
+	return FarmNo('nothing: no wave, no camp')
 end
 
 
@@ -476,6 +708,22 @@ end
 
 function Think()
 	if J.CanNotUseAction(bot) then return end
+	-- A ranged hero at a camp keeps its distance: between attacks it steps
+	-- away from a neutral that is hitting it (Arc Warden walked right into
+	-- the ancients at 20:10 and nearly died).
+	if bot:GetAttackRange() > 400 and not runMode then
+		local close
+		for _, n in pairs(bot:GetNearbyNeutralCreeps(350)) do
+			if J.IsValid(n) and n:GetAttackTarget() == bot then close = n break end
+		end
+		local sinceAttack = GameTime() - bot:GetLastAttackTime()
+		if close and sinceAttack > 0.15 and sinceAttack < bot:GetSecondsPerAttack() - 0.25 then
+			local away = bot:GetLocation() - close:GetLocation()
+			if away:Length2D() < 1 then away = Vector(1, 0, 0) end
+			bot:Action_MoveToLocation(bot:GetLocation() + away:Normalized() * 250)
+			return
+		end
+	end
 	if J.Utils.IsBotThinkingMeaningfulAction(bot, Customize.ThinkLess, "farm") then return end
 	sec = math.floor(DotaTime()) % 60
 	if runMode
@@ -577,6 +825,23 @@ function Think()
 		end
 	end
 
+	-- The wave the desire picked: go to it. Think went to the camp logic
+	-- whenever no enemy creep was within 900, so the bot walked towards a
+	-- camp while the desire kept choosing the wave ("front" 49% of the farm
+	-- time, 211 g/min for Slark by 20:00, bot vs bot 9102944605).
+	if bot._farmBranch == 'front' and bot._farmLane then
+		local front = GetLaneFrontLocation(GetTeam(), bot._farmLane, -200)
+		if front then
+			if GetUnitToLocationDistance(bot, front) > 250 then bot:Action_MoveToLocation(front) end
+			return -- there: wait for the wave
+		end
+	end
+	-- The wave seen 900-1600 away: walk to it, not to a camp.
+	if bot._farmBranch == 'wave' and bot.farmLocation and GetUnitToLocationDistance(bot, bot.farmLocation) > 250 then
+		bot:Action_MoveToLocation(bot.farmLocation)
+		return
+	end
+
 	bot._farm_repick_at = bot._farm_repick_at or 0
 	if GameTime() >= (bot._farm_repick_at or 0) then
 		bot._farm_repick_at = GameTime() + 1.0
@@ -586,22 +851,22 @@ function Think()
 			local oldDist = old and GetUnitToLocationDistance(bot, old.cattr.location) or 9e9
 	
 			local avail = J.Role['availableCampTable']
-			local nearest = J.Site.GetClosestNeutralSpwan(bot, avail)
+			local nearest = FarmPlan.BestCamp(bot, avail, J.Site.GetClosestNeutralSpwan)
 	
 			if nearest then
 				local newDist = GetUnitToLocationDistance(bot, nearest.cattr.location)
 				-- switch if we save >800 units or ETA improves a lot and danger isn’t worse
-				if newDist + 200 < oldDist and not J.Site.IsCampDangerous(bot, nearest) then
+				if newDist + 200 < oldDist and FarmPlan.IsSafe(bot, nearest) then
 					preferedCamp = nearest
 				end
 			end
 		else
-			preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp);
+			preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan);
 		end
 	end
 	
 	
-	if preferedCamp == nil then preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp);end
+	if preferedCamp == nil then preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan);end
 	if preferedCamp ~= nil then
 		local targetFarmLoc = preferedCamp.cattr.location;
 		local cDist = GetUnitToLocationDistance(bot, targetFarmLoc);
@@ -621,7 +886,7 @@ function Think()
 			-- Pick a different camp instead
 			J.Role['availableCampTable'], preferedCamp = J.Site.UpdateAvailableCamp(bot, preferedCamp, J.Role['availableCampTable']);
 			availableCamp = J.Role['availableCampTable']
-			preferedCamp = J.Site.GetClosestNeutralSpwan(bot, availableCamp)
+			preferedCamp = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan)
 			if preferedCamp == nil then return end
 			targetFarmLoc = preferedCamp.cattr.location
 			cDist = GetUnitToLocationDistance(bot, targetFarmLoc)
@@ -696,7 +961,7 @@ function Think()
 					farmState = FARM_STATE_NONE;
 					J.Role['availableCampTable'], preferedCamp = J.Site.UpdateAvailableCamp(bot, preferedCamp, J.Role['availableCampTable']);
 					availableCamp = J.Role['availableCampTable'];	
-					preferedCamp  = J.Site.GetClosestNeutralSpwan(bot, availableCamp);
+					preferedCamp  = FarmPlan.BestCamp(bot, availableCamp, J.Site.GetClosestNeutralSpwan);
 
 
 					local farmTarget = J.Site.FindFarmNeutralTarget(neutralCreeps)
@@ -931,6 +1196,27 @@ end
 
 
 local enemyPids = nil;
+-- An enemy tower that shoots us or will: its target is us, or we're in its
+-- reach (~830 from its center) with none of our creeps under it.
+function X.TowerThreat(bot, tw)
+	if not tw then return false end
+	local okT, tgt = pcall(function() return tw:GetAttackTarget() end)
+	if okT and tgt == bot then return true end
+	if GetUnitToUnitDistance(bot, tw) > 830 then return false end
+	for _, c in pairs(bot:GetNearbyLaneCreeps(1600, false)) do
+		if J.IsValid(c) and GetUnitToUnitDistance(c, tw) < 750 then return false end
+	end
+	return true
+end
+-- Which escape rule fired (printed at most every 20 s per bot).
+function X.RunWhy(bot, secs, why)
+	if secs > 0 and (bot._runLogT or -math.huge) < DotaTime() - 20 then
+		bot._runLogT = DotaTime()
+		print(string.format('[Diag] %s runs %.1f s (%s, level %d, HP %d%%)', bot:GetUnitName(), secs, why, bot:GetLevel(), math.floor(J.GetHP(bot) * 100)))
+	end
+	return secs
+end
+
 function X.ShouldRun(bot)
 	if bot:HasModifier('modifier_medusa_stone_gaze_facing') 
 	then
@@ -940,7 +1226,7 @@ function X.ShouldRun(bot)
 		then
 			
 		else  
-			return 3.33
+			return X.RunWhy(bot, 3.33, 'rule 1')
 		end
 	end
 
@@ -948,7 +1234,7 @@ function X.ShouldRun(bot)
 	if bot:IsChanneling() 
 	   or not bot:IsAlive()
 	then
-		return 0
+		return X.RunWhy(bot, 0, 'rule 2')
 	end	   
 	
 	local botLevel    = bot:GetLevel();
@@ -964,17 +1250,24 @@ function X.ShouldRun(bot)
 
 	if enemyFountainDistance < 1000
 	then
-		return 2;
+		return X.RunWhy(bot, 2, 'rule 3')
 	end
 
 	if bot:DistanceFromFountain() < 200
 		and botMode ~= BOT_MODE_RETREAT
 		and ( J.GetHP(bot) + J.GetMP(bot) < 1.7 )
 	then
-		return 3;
+		return X.RunWhy(bot, 3, 'rule 4')
 	end
 
+	-- A target picked on purpose (a harass or fight window, a kill combo, the
+	-- fight check's "go") isn't a reason to run: these two rules cancelled
+	-- every lane harass (Undying "farmed" = ran 19% of the first 5 minutes).
+	local bDeliberate = (bot.forceFightUntil or -math.huge) > DotaTime()
+		or (bot._killCombo ~= nil)
+		or (bot._combat ~= nil and bot._combat.go and DotaTime() - (bot._fightHintT or -math.huge) < 1.5)
 	if botLevel < 6
+		and not bDeliberate
 		and DotaTime() > 30
 		and DotaTime() < 8 * 60
 		and enemyFountainDistance < 8111
@@ -984,7 +1277,7 @@ function X.ShouldRun(bot)
 		   and (  not J.IsInRange(bot,botTarget,bot:GetAttackRange() + 150) 
 				  or not J.CanKillTarget(botTarget, bot:GetAttackDamage() * 2.33, DAMAGE_TYPE_PHYSICAL) )
 		then
-			return 2.88;
+			return X.RunWhy(bot, 2.88, 'rule 5')
 		end
 	end
 
@@ -1003,7 +1296,7 @@ function X.ShouldRun(bot)
 			   and not ( allyLevel - 2 > enemyLevel and aliveEnemyCount == 3)
 			   and #nAllyLaneCreeps <= 4
 			then
-				return 1.33;
+				return X.RunWhy(bot, 1.33, 'rule 6')
 			end
 		end
 				
@@ -1011,11 +1304,12 @@ function X.ShouldRun(bot)
 	
 	-- 前期线上别顶着小兵打太凶
 	if botLevel < 5
+	and not bDeliberate
 	and bot:WasRecentlyDamagedByCreep(1)
-	and J.GetHP(bot) < 0.7
-	and botTarget ~= nil
+	and J.GetHP(bot) < 0.5
+	and botTarget ~= nil and botTarget:IsHero() -- last hitting a creep draws creep hits; that's normal (24 runs in 5 min)
 	and J.GetHP(botTarget) > J.GetHP(bot) - 0.15 then
-		return 2;
+		return X.RunWhy(bot, 2, 'rule 7')
 	end
 
 	local nEnemyTowers = bot:GetNearbyTowers(898, true);
@@ -1027,7 +1321,7 @@ function X.ShouldRun(bot)
 		   or enemyAncientDistance <= 1314
 		   or enemyFountainDistance <= 2828
 		then
-			return 2;
+			return X.RunWhy(bot, 2, 'rule 8')
 		end
 	end
 	
@@ -1036,16 +1330,19 @@ function X.ShouldRun(bot)
 	then
 		if nEnemyTowers[1]:HasModifier("modifier_invulnerable") and aliveEnemyCount > 1
 		then
-			return 2.5;
+			return X.RunWhy(bot, 2.5, 'rule 9')
 		end
 		
 		if  enemyAncientDistance > 2100
 			and enemyAncientDistance < GetUnitToUnitDistance(nEnemyTowers[1],enemyAncient) - rushEnemyTowerDistance
 		then
 			local nTarget = J.GetProperTarget(bot);
-			if nTarget == nil
+			-- Past their tower: only when it's on us (or will be). A melee
+			-- hero walking round the tower with our wave under it counted as
+			-- "past it" and ran 3.9 s (Wraith King at their T1, 9105652499).
+			if nTarget == nil and X.TowerThreat(bot, nEnemyTowers[1])
 			then
-				return 3.9;
+				return X.RunWhy(bot, 3.9, 'rule 10')
 			end
 			
 			if J.IsValidHero(nTarget) and aliveEnemyCount > 2
@@ -1065,7 +1362,7 @@ function X.ShouldRun(bot)
 				
 				if not assistAlly 
 				then
-					return 2.5;
+					return X.RunWhy(bot, 2.5, 'rule 11')
 				end
 				
 			end
@@ -1083,15 +1380,18 @@ function X.ShouldRun(bot)
 			 nLongEnemyTowers = bot:GetNearbyTowers(1100, true);
 			 nEnemyTowers     = bot:GetNearbyTowers(980, true);
 		end
+		-- Only when the tower is actually on us: standing near it (an
+		-- offlaner's wave at their tower) made bots run 20 times in 5 min.
+		local bTowerOnMe = (nLongEnemyTowers[1] ~= nil and nLongEnemyTowers[1]:GetAttackTarget() == bot) or bot:WasRecentlyDamagedByTower(1.0)
 		if ( botLevel <= 2 or DotaTime() < 2 * 60 )
-			and nLongEnemyTowers[1] ~= nil
+			and nLongEnemyTowers[1] ~= nil and bTowerOnMe
 		then
-			return 2;
+			return X.RunWhy(bot, 2, 'rule 12')
 		end
 		if ( botLevel <= 4 or DotaTime() < 3 * 60 )
-			and nEnemyTowers[1] ~= nil
+			and nEnemyTowers[1] ~= nil and bTowerOnMe
 		then
-			return 2;
+			return X.RunWhy(bot, 2, 'rule 13')
 		end
 		if botLevel <= 9
 			and nEnemyTowers[1] ~= nil
@@ -1099,7 +1399,7 @@ function X.ShouldRun(bot)
 			and nEnemyTowers[1]:GetAttackTarget() == bot
 			and #hAllyHeroList <= 1
 		then
-			return 2;
+			return X.RunWhy(bot, 2, 'rule 14')
 		end
 	end
 
@@ -1112,15 +1412,21 @@ function X.ShouldRun(bot)
 			 nLongEnemyTowers = bot:GetNearbyTowers(988, true); 
 			 nEnemyTowers     = bot:GetNearbyTowers(966, true); 
 		end
+		-- An enemy tower near: run only when it shoots us or will (in its
+		-- reach, ~830 from its center, with none of our creeps under it).
+		-- "Within 999 / 898" ran the offlaner off every creep meeting by
+		-- their T1 (Dragon Knight, "rule 15" from 1:00, lost last hits,
+		-- 9105606782).
+		local function TowerThreat(tw) return X.TowerThreat(bot, tw) end
 		if ( botLevel <= 2 or DotaTime() < 2 * 60 )
-			and nLongEnemyTowers[1] ~= nil
+			and TowerThreat(nLongEnemyTowers[1])
 		then
-			return 1;
+			return X.RunWhy(bot, 1, 'rule 15')
 		end	
 		if ( botLevel <= 4 or DotaTime() < 3 * 60 )
-			and nEnemyTowers[1] ~= nil
+			and TowerThreat(nEnemyTowers[1])
 		then
-			return 1;
+			return X.RunWhy(bot, 1, 'rule 16')
 		end	
 		if botLevel <= 9
 			and nEnemyTowers[1] ~= nil
@@ -1128,7 +1434,7 @@ function X.ShouldRun(bot)
 			and nEnemyTowers[1]:GetAttackTarget() == bot
 			and #hAllyHeroList <= 1
 		then
-			return 1;
+			return X.RunWhy(bot, 1, 'rule 17')
 		end
 	end
 
@@ -1162,7 +1468,7 @@ function X.ShouldRun(bot)
 			local nNearByHeroes = bot:GetNearbyHeroes(700,true,BOT_MODE_NONE);
 			if #nNearByHeroes < 2
 	        then
-				return 4;
+				return X.RunWhy(bot, 4, 'rule 18')
 			end
 		end	
 		if  botLevel >= 9 and botLevel <= 17  
@@ -1173,7 +1479,7 @@ function X.ShouldRun(bot)
 			local nNearByHeroes = bot:GetNearbyHeroes(700,true,BOT_MODE_NONE);
 			if #nNearByHeroes < 2
 	        then
-				return 3;
+				return X.RunWhy(bot, 3, 'rule 19')
 			end
 		end
 		local nEnemy = bot:GetNearbyHeroes(800,true,BOT_MODE_NONE);
@@ -1185,11 +1491,11 @@ function X.ShouldRun(bot)
 				and J.GetHP(bot) < 0.45
 				and enemy:IsFacingLocation(bot:GetLocation(),20)
 			then
-				return 3;
+				return X.RunWhy(bot, 3, 'rule 20')
 			end
 		end
 	end
-	return 0
+	return X.RunWhy(bot, 0, 'rule 21')
 end
 
 function X.IsThereT3Detroyed()
@@ -1208,3 +1514,10 @@ function X.IsThereT3Detroyed()
 	end	
 	return false;
 end
+
+-- Per-mode timing (FunLib/prof).
+local __Prof = require(GetScriptDirectory()..'/FunLib/prof')
+if GetDesire then GetDesire = __Prof.Wrap('farm', GetDesire) end
+if Think then Think = __Prof.Wrap('farm think', Think) end
+
+print('[Load] mode_farm_generic end')

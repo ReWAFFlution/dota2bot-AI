@@ -1,6 +1,13 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] mode_rune_generic start')
 local X = {}
 local J = require(GetScriptDirectory()..'/FunLib/jmz_func')
 local Customize = require(GetScriptDirectory()..'/Customize/general')
+local EarlyGame = require(GetScriptDirectory()..'/FunLib/early_game')
+local MidPlay = require(GetScriptDirectory()..'/FunLib/mid_play')
+local StuckGuard = require(GetScriptDirectory()..'/FunLib/stuck_guard')
+local Objectives = require(GetScriptDirectory()..'/FunLib/objectives')
+local SafeCall = require(GetScriptDirectory()..'/FunLib/safe_call')
 Customize.ThinkLess = Customize.Enable and Customize.ThinkLess or 1
 
 local bot = GetBot()
@@ -56,12 +63,88 @@ local nShrineOfWisdomTeam = TEAM_RADIANT
 --------------------------------------------------------------------
 -- GetDesire  (reference structure, with local additions)
 --------------------------------------------------------------------
+-- Waiting at a spot is fine in the last seconds before runes spawn.
+local function RuneSpawnSoon(t) local sec = t % 60 return sec > 52 or sec < 3 end
+
+-- A rune right on the way (within 900) that is up: take it. Checked before
+-- the idle and stuck switches below: Spirit Breaker stood on the bottom
+-- bounty spot capturing the watcher, the idle check turned the rune mode
+-- off, and the rune stayed under him (9102662640, 13:20).
+local function NearRuneDesire()
+	-- A rune right on the way (within 900): take it, it's two seconds
+	-- (Bristleback ran past a bounty rune: its distance-scaled desire lost to
+	-- push/farm). Not while retreating or fighting.
+	bot._passRune = nil
+	-- Within 900 with no enemy hero within 700: even while
+	-- retreating or fighting (WK backed off past a bounty rune and left it).
+	local nearFree = #J.GetEnemiesNearLoc(bot:GetLocation(), 700) == 0
+	local busy = J.IsRetreating(bot) or J.IsGoingOnSomeone(bot) or J.GetHP(bot) <= 0.3
+	if DotaTime() > 0 and (not busy or nearFree) then
+		for _, r in ipairs({ RUNE_BOUNTY_1, RUNE_BOUNTY_2, RUNE_BOUNTY_3, RUNE_BOUNTY_4, RUNE_POWERUP_1, RUNE_POWERUP_2 }) do
+			bot._runeBan = bot._runeBan or {}
+			if type(r) == 'number' and GetRuneStatus(r) == RUNE_STATUS_AVAILABLE and DotaTime() > (bot._runeBan[r] or -math.huge) then
+				local loc = GetRuneSpawnLocation(r)
+				-- Standing on it 2 s without getting it: the status lags behind
+				-- (Pugna stood at a picked-up bounty spot): leave it for a minute.
+				if loc and GetUnitToLocationDistance(bot, loc) < 250 then
+					bot._runeAtT = bot._runeAtT or {}
+					bot._runeAtT[r] = bot._runeAtT[r] or DotaTime()
+					if DotaTime() - bot._runeAtT[r] > 2 then bot._runeBan[r] = DotaTime() + 60 bot._runeAtT[r] = nil end
+				elseif bot._runeAtT then
+					bot._runeAtT[r] = nil
+				end
+				local dist = loc and GetUnitToLocationDistance(bot, loc) or math.huge
+				-- No closer for 3 s: it can't be reached from here, or the
+				-- status lies (Enigma circled 8 s within 169 next to the
+				-- watcher at (-1701, 3972), bot vs bot 9102944605, 31:00).
+				bot._runeProg = bot._runeProg or {}
+				local pr = bot._runeProg[r]
+				-- Only while the rune mode is on: backing off from an enemy by
+				-- the rune isn't "can't reach" (Zeus, 9103068510, 2:20).
+				if dist < 900 and bot:GetActiveMode() ~= BOT_MODE_RUNE then
+					bot._runeProg[r] = nil
+				elseif dist < 900 then
+					local now = DotaTime()
+					if not pr or now - pr.seen > 2 then
+						bot._runeProg[r] = { d = dist, t = now, seen = now }
+					elseif dist < pr.d - 60 then
+						pr.d, pr.t, pr.seen = dist, now, now
+					elseif now - pr.t <= 3 then
+						pr.seen = now
+					else
+						bot._runeBan[r] = DotaTime() + 60
+						bot._runeProg[r] = nil
+						print(string.format('[Diag] %s can\'t reach rune %d (%d away, no closer in 3 s): skips it for 60 s', bot:GetUnitName(), r, dist))
+					end
+				end
+				if DotaTime() > (bot._runeBan[r] or -math.huge)
+				and loc and (loc.x ~= 0 or loc.y ~= 0) and dist < 900
+				and not (#J.GetEnemiesNearLoc(loc, 900) > 0 and (function()
+					local ok, v = pcall(Objectives.FightAt, loc, bot, false, true)
+					return ok and v and v < 0.8 end)()) then
+					bot._passRune = r
+					return busy and 0.97 or BOT_MODE_DESIRE_VERYHIGH
+				end
+			end
+		end
+	end
+	return nil
+end
+
 function GetDesire()
 	X.InitRune()
+	local nNear = NearRuneDesire()
+	if nNear then return nNear end
+	-- Standing at a rune spot doing nothing: back to the game for a while.
+	if StuckGuard.Blocked(bot, 'rune', BOT_MODE_RUNE, 40, RuneSpawnSoon) then return BOT_MODE_DESIRE_NONE end
+	if DotaTime() > 60 and not RuneSpawnSoon(DotaTime()) and Objectives.IsIdle(bot) then return BOT_MODE_DESIRE_NONE end
 
-	if (DotaTime() > 2 * 60 and DotaTime() < 6 * 60 and GetUnitToLocationDistance(bot, GetRuneSpawnLocation(RUNE_POWERUP_2)) < 80) then
-		return BOT_MODE_DESIRE_NONE
-	end
+	-- Start of the game: bounty runes by position, harass, smoke gank.
+	local nEarlyDesire = SafeCall('EarlyGame.GetDesire', EarlyGame.GetDesire, bot)
+	if nEarlyDesire then return nEarlyDesire end
+
+	-- (Removed: "no rune within 80 of the bottom river spot from 2:00 to 6:00",
+	-- it stopped the mid from picking the water rune there.)
 
 	bBottle = bot:FindItemSlot('item_bottle') >= 0
 	botHP = J.GetHP(bot)
@@ -178,21 +261,22 @@ function GetDesire()
 					else
 						return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, 3500)
 					end
-				elseif rune.status == RUNE_STATUS_UNKNOWN
-					and rune.distance <= nProximityRadius * 1.5
-					and DotaTime() > 3 * 60 + 50
-					and ((minute % 4 == 0) or (minute % 4 == 3) and second > 45)
+				-- Bounty runes spawn every 3 minutes now (this waited on a 4-minute
+				-- schedule, and at :52 of every minute): wait at the spot only in
+				-- the last 10 s before a spawn, from nearby.
+				elseif (rune.status == RUNE_STATUS_UNKNOWN or rune.status == RUNE_STATUS_MISSING)
+					and rune.distance <= nProximityRadius
+					and DotaTime() > 2 * 60
+					and minute % 3 == 2 and second > 50
 				then
 					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius)
-				elseif rune.status == RUNE_STATUS_MISSING
-					and rune.distance <= nProximityRadius * 1.5
-					and DotaTime() > 3 * 60 + 50
-					and ((minute % 4 == 3) or second > 52)
-				then
-					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius * 2.5)
 				end
 			else
 				-- Power rune / water rune
+				-- Mid priority: water runes after a cleared wave, power runes from 6:00.
+				local nMidDesire = MidPlay.PowerRuneDesire(bot, rune.location, rune.status, rune.type, rune.distance, botHP, botMP, bBottle)
+				if nMidDesire ~= nil then return nMidDesire end
+
 				if rune.status == RUNE_STATUS_AVAILABLE then
 					if X.IsEnemyPickRune(rune.location) then return BOT_MODE_DESIRE_NONE end
 
@@ -204,20 +288,33 @@ function GetDesire()
 						return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius)
 					end
 
-					if bBottle or (not J.IsEarlyGame() and botPos <= 3) then
-						return X.GetScaledDesire(BOT_MODE_DESIRE_HIGH, rune.distance, nProximityRadius * 2.5)
+					-- The carry and the offlaner take a power rune on their way, not
+					-- from across the map (Drow Ranger 15% of 10-15 min in the rune
+					-- mode, 6.6k at 20:00, bot vs bot 9105740279); the mid and the
+					-- supports from up to 4000.
+					local reach = (botPos == 1 or botPos == 3) and 1800 or nProximityRadius * 2.5
+					if rune.distance > reach then
+						-- (nothing: farm)
+					elseif bBottle or (not J.IsEarlyGame() and botPos <= 3) then
+						return X.GetScaledDesire(BOT_MODE_DESIRE_HIGH, rune.distance, reach)
 					else
-						return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius * 2.5)
+						return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, reach)
 					end
-				elseif rune.status == RUNE_STATUS_UNKNOWN and DotaTime() > 113 then
-					if bBottle or (not J.IsEarlyGame() and botPos <= 3) then
-						return X.GetScaledDesire(BOT_MODE_DESIRE_HIGH, rune.distance, nProximityRadius * 2.5)
-					else
-						return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius)
-					end
-				elseif rune.status == RUNE_STATUS_MISSING and DotaTime() > 60 and (minute % 2 == 1 and second > 53) then
+				-- Out of sight ("unknown") is most of the time: check it only right
+				-- after a spawn (even minute, first 10 s) and from nearby (DK spent
+				-- 23% of 10-15 min walking to river spots to look).
+				elseif rune.status == RUNE_STATUS_UNKNOWN and DotaTime() > 113
+				and minute % 2 == 0 and second < 10 and rune.distance <= ((botPos == 1 or botPos == 3) and 1000 or 2000) then
+					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, 2000)
+				-- The horn: the mid checks the river spots by its lane (Earth
+				-- Spirit stood by his tower while the top one held a rune).
+				elseif rune.status == RUNE_STATUS_UNKNOWN and DotaTime() >= 0 and DotaTime() < 20
+				and botPos == 2 and rune.distance <= 2500 then
+					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, 2000)
+				-- (Waiting for a spawn / guarding a rune: not the carry or offlaner.)
+				elseif rune.status == RUNE_STATUS_MISSING and DotaTime() > 60 and (minute % 2 == 1 and second > 53) and botPos ~= 1 and botPos ~= 3 then
 					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius)
-				elseif rune.status == RUNE_STATUS_UNKNOWN and X.IsTeamMustSaveRune(rune.location) and DotaTime() > 113 and rune.distance <= nProximityRadius * 2 then
+				elseif rune.status == RUNE_STATUS_UNKNOWN and botPos ~= 1 and botPos ~= 3 and X.IsTeamMustSaveRune(rune.location) and DotaTime() > 113 and rune.distance <= nProximityRadius * 2 then
 					return X.GetScaledDesire(BOT_MODE_DESIRE_MODERATE, rune.distance, nProximityRadius * 2)
 				end
 			end
@@ -247,14 +344,63 @@ end
 --------------------------------------------------------------------
 local fNextMovementTime = -math.huge
 function Think()
+	if SafeCall('EarlyGame.Think', EarlyGame.Think, bot) then return end
+
 	if bot:IsInvulnerable() and bot:DistanceFromFountain() < 500 then
 		bot:Action_MoveToLocation(bot:GetLocation() + RandomVector(500))
 		return
 	end
 
+	-- On an available rune: pick it up whatever is queued (Keeper of the Light
+	-- stood on a bounty "0 away" for 3 s until the stuck check gave up,
+	-- 9105606782; a queued action makes CanNotUseAction say wait). A fresh
+	-- order every 0.6 s, the queue cleared first.
+	if bot._passRune and bot:IsAlive() and not bot:IsChanneling() and not bot:IsCastingAbility() and not bot:IsStunned() then
+		local loc = GetRuneSpawnLocation(bot._passRune)
+		if GetUnitToLocationDistance(bot, loc) <= 250 then
+			local now = DotaTime()
+			if now - (bot._runeOrderT or -math.huge) >= 0.6 then
+				-- The rune under us may answer to another slot: the order for
+				-- the spot's own slot came back idle and the bot stood on a
+				-- bounty (Razor at the river spot, slot 0, 9105717267; Keeper
+				-- the same, 9105606782). Each retry tries the next available slot.
+				local again = bot._runeOrderT and now - bot._runeOrderT < 2
+				local slots = { bot._passRune }
+				-- Only slots whose spot is here: an order for a rune elsewhere walks
+				-- the bot there - Kez on the bottom river bounty tried slot 0 and
+				-- walked toward the top one, Furion took it, and Kez stood in mid
+				-- (9106490293, 0:03-0:20).
+				for _, r2 in ipairs({ RUNE_POWERUP_1, RUNE_POWERUP_2, RUNE_BOUNTY_1, RUNE_BOUNTY_2, RUNE_BOUNTY_3, RUNE_BOUNTY_4 }) do
+					if type(r2) == 'number' and r2 ~= bot._passRune and GetRuneStatus(r2) == RUNE_STATUS_AVAILABLE then
+						local okL, l2 = pcall(GetRuneSpawnLocation, r2)
+						if okL and l2 and GetUnitToLocationDistance(bot, l2) < 400 then table.insert(slots, r2) end
+					end
+				end
+				bot._runeTryIdx = again and ((bot._runeTryIdx or 1) % #slots) + 1 or 1
+				local r = slots[bot._runeTryIdx]
+				if again and now - (bot._runeOrderLogT or -math.huge) > 30 then
+					bot._runeOrderLogT = now
+					print(string.format('[Diag] %s on rune %d: pickup again as slot %d (action %s, %d queued)', bot:GetUnitName(), bot._passRune,
+						r, tostring(bot:GetCurrentActionType()), bot:NumQueuedActions()))
+				end
+				bot._runeOrderT = now
+				bot:Action_ClearActions(true)
+				bot:Action_PickUpRune(r)
+			end
+			return
+		end
+	end
+
 	if J.CanNotUseAction(bot)
 	or bot:GetCurrentActionType() == BOT_ACTION_TYPE_PICK_UP_RUNE
 	then
+		return
+	end
+
+	-- The rune on the way (see GetDesire).
+	if bot._passRune then
+		local loc = GetRuneSpawnLocation(bot._passRune)
+		if GetUnitToLocationDistance(bot, loc) > 250 then bot:Action_MoveToLocation(loc) else bot:Action_PickUpRune(bot._passRune) end
 		return
 	end
 
@@ -352,7 +498,7 @@ function Think()
 	end
 
 	-- Post-horn rune pickup (reference pattern using bot.rune state)
-	if bot.rune and bot.rune.normal then
+	if bot.rune and bot.rune.normal and type(bot.rune.normal.location) == 'number' and bot.rune.normal.location ~= -1 then -- nil before a rune is chosen
 		local botAttackRange = math.min(bot:GetAttackRange() + 150, 1200)
 		local nInRangeEnemy = J.GetEnemiesNearLoc(bot:GetLocation(), botAttackRange)
 		local nEnemyCreeps = bot:GetNearbyCreeps(botAttackRange, true)
@@ -369,7 +515,9 @@ function Think()
 				end
 			end
 
-			if rune.distance > 50 then
+			-- Live distance (rune.distance is from the last desire update): within
+			-- 300 the pickup order walks the last steps itself.
+			if GetUnitToLocationDistance(bot, vRuneLocation) > 300 then
 				for _, enemyHero in pairs(nInRangeEnemy) do
 					if J.IsValidHero(enemyHero)
 					and (1.5 * bot:GetEstimatedDamageToTarget(false, bot, 5.0, DAMAGE_TYPE_ALL) > enemyHero:GetEstimatedDamageToTarget(true, bot, 5.0, DAMAGE_TYPE_ALL))
@@ -414,6 +562,13 @@ function Think()
 				return
 			end
 
+			-- At the spot: try to pick up whatever is there. The status can stay
+			-- "not available" for a rune the bot is standing on (SF stood on one
+			-- for 10 s and the enemy took it).
+			if GetUnitToLocationDistance(bot, vRuneLocation) <= 300 and DotaTime() >= 0 then
+				bot:Action_PickUpRune(rune.location)
+				return
+			end
 			bot.rune.location = vRuneLocation
 			bot:Action_MoveToLocation(vRuneLocation)
 			return
@@ -448,6 +603,7 @@ end
 function X.IsSuitableToPickRune()
 	if X.IsNearRune(bot, 550) then return true end
 
+	if not (bot.rune and bot.rune.normal and type(bot.rune.normal.location) == 'number') then return false end
 	local vRuneLocation = GetRuneSpawnLocation(bot.rune.normal.location)
 
 	if (J.IsRetreating(bot) and botActiveModeDesire > BOT_MODE_DESIRE_HIGH)
@@ -486,7 +642,15 @@ function X.GetBestRune()
 	for _, rune in pairs(nRuneList) do
 		local vRuneLocation = GetRuneSpawnLocation(rune)
 
-		if X.IsTheClosestAlly(bot, vRuneLocation)
+		-- River runes before 15:00 are the mid's, whoever stands closer.
+		local bMidRune = J.GetPosition(bot) == 2 and DotaTime() < 15 * 60
+			and (rune == RUNE_POWERUP_1 or rune == RUNE_POWERUP_2)
+		-- River spots are empty before 2:00 though reported "available".
+		-- (But at the horn they hold bounties: Arc Warden took one at 0:01 and
+		-- the other one stayed there, so the mid may go for them until 0:20.)
+		local bEmptyRiver = DotaTime() < 2 * 60 and (rune == RUNE_POWERUP_1 or rune == RUNE_POWERUP_2)
+			and not (bMidRune and DotaTime() >= 0 and DotaTime() < 20)
+		if not bEmptyRiver and (bMidRune or X.IsTheClosestAlly(bot, vRuneLocation))
 		and not X.IsPingedByHumanPlayer(vRuneLocation, math.huge)
 		and not IsHumanClaimingRune(rune)
 		and not X.IsMissing(rune)
@@ -763,6 +927,17 @@ function X.GetCurrentWisdomTime()
 end
 
 function X.GetWisdomAlly(vLocation)
+	-- A support first (the XP is theirs; the closest hero was often the
+	-- farming carry, 9105740279), the closest anyone when none is near.
+	local sup, supD = nil, 6000
+	for i = 1, 5 do
+		local member = GetTeamMember(i)
+		if J.IsValidHero(member) and not J.IsDoingTormentor(member) and J.GetPosition(member) >= 4 then
+			local d = GetUnitToLocationDistance(member, vLocation)
+			if d < supD then sup, supD = member, d end
+		end
+	end
+	if sup then return sup end
 	local target = nil
 	local targetDistance = math.huge
 	for i = 1, 5 do
@@ -827,3 +1002,10 @@ function X.GetShrineOfWisdomTeam()
 
 	return nil
 end
+
+-- Per-mode timing (FunLib/prof).
+local __Prof = require(GetScriptDirectory()..'/FunLib/prof')
+if GetDesire then GetDesire = __Prof.Wrap('rune', GetDesire) end
+if Think then Think = __Prof.Wrap('rune think', Think) end
+
+print('[Load] mode_rune_generic end')

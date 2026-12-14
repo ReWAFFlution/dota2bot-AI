@@ -1,3 +1,5 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] item_purchase_generic start')
 local bot = GetBot()
 local botName = bot:GetUnitName()
 if bot == nil or bot:IsInvulnerable() or not bot:IsHero() or not bot:IsAlive() or not string.find(botName, "hero") or bot:IsIllusion() then return end
@@ -37,10 +39,31 @@ bot.SecretShop = false
 local sPurchaseList = BotBuild['sBuyList']
 local sItemSellList = BotBuild['sSellList']
 
+-- Meta build from Stratz data (FunLib/item_meta_data.lua) instead of the hero
+-- file's list, unless the user customized this hero or a special mode is on.
+local okStrategy, ItemStrategy = pcall(require, GetScriptDirectory()..'/FunLib/item_strategy')
+if not okStrategy then ItemStrategy = nil end
+local function MetaBuyList(heroName, unit, fallback)
+	if ItemStrategy == nil or unit.bUserItemBuild or Role.IsPvNMode() or Role.IsAllShadow() then
+		return fallback
+	end
+	local list = ItemStrategy.GetMetaBuyList(heroName, J.GetPosition(unit))
+	if list then
+		print('[Items] '..heroName..' uses the meta build for pos '..tostring(J.GetPosition(unit)))
+		return list
+	end
+	return fallback
+end
+sPurchaseList = MetaBuyList(botName, bot, sPurchaseList)
+-- Items a patch removed from the shop are replaced or dropped.
+if ItemStrategy ~= nil and ItemStrategy.CleanBuildList and sPurchaseList ~= nil then
+	sPurchaseList = ItemStrategy.CleanBuildList(sPurchaseList, botName)
+end
+
 
 if sPurchaseList == nil then
 	print("[ERROR] Can't load purchase list for: " .. botName)
-	print("Stack Trace:", debug.traceback())
+	print("Stack Trace:", ((debug and debug.traceback) and debug.traceback() or ''))
 	return
 end
 
@@ -85,8 +108,76 @@ local function _countOwnedEverywhere(unit, itemName)
 		local it = unit:GetItemInSlot(slot)
 		if it ~= nil and it:GetName() == itemName then count = count + 1 end
 	end
-	-- we cannot reliably inspect courier bags here; use conservative logic elsewhere.
+	-- Items the courier is carrying to us count too: SF bought a second pair
+	-- of boots while the first was on the courier.
+	local courier = unit.theCourier
+	if courier ~= nil and not courier:IsNull() then
+		for slot = 0, 8 do
+			local it = courier:GetItemInSlot(slot)
+			if it ~= nil and it:GetName() == itemName then count = count + 1 end
+		end
+	end
 	return count
+end
+
+-- How many of each basic item the whole recipe of `itemName` takes, counting
+-- duplicates (Magic Wand: 2 branches). The to-buy list skips what the hero
+-- already owns, so it can't be used for this: with one starting branch it
+-- holds one branch, and the owned branch then "satisfied" it.
+local function _fullBasicCounts(itemName, acc)
+	acc = acc or {}
+	local comps = Item[itemName]
+	if type(comps) == 'table' and #comps > 0 then
+		for _, c in ipairs(comps) do _fullBasicCounts(c, acc) end
+	else
+		acc[itemName] = (acc[itemName] or 0) + 1
+	end
+	return acc
+end
+
+-- Is `name` a component (at any depth) of an item still planned? Such items
+-- are never sold as fillers (a Radiance part was sold once the target moved
+-- on to BKB).
+local function _plannedComponent(name)
+	for _, planned in ipairs(bot.purchaseListInReverseOrder or {}) do
+		if planned == name or (_fullBasicCounts(planned)[name] ~= nil) then return true end
+		local comps = Item[planned]
+		if type(comps) == 'table' then
+			for _, c in ipairs(comps) do if c == name then return true end end
+		end
+	end
+	return false
+end
+
+-- Is `name` already built into an item the hero owns (Dagon 3 inside Dagon 5)?
+local function _contains(item, name, depth)
+	if depth > 6 then return false end
+	local comps = Item[item]
+	if type(comps) ~= 'table' then return false end
+	for _, c in ipairs(comps) do
+		if c == name or _contains(c, name, depth + 1) then return true end
+	end
+	return false
+end
+local function _insideOwnedUpgrade(name)
+	for slot = 0, 16 do
+		local it = bot:GetItemInSlot(slot)
+		if it ~= nil and it:GetName() ~= name and _contains(it:GetName(), name, 0) then return true end
+	end
+	return false
+end
+
+-- Does the bot hold any part of `target` (so dropping it would waste gold)?
+local function _holdsPartOf(target)
+	local counts = _fullBasicCounts(target)
+	for part, _ in pairs(counts) do
+		if part ~= target and bot:FindItemSlot(part) >= 0 then return true end
+	end
+	local comps = Item[target]
+	if type(comps) == 'table' then
+		for _, c in ipairs(comps) do if bot:FindItemSlot(c) >= 0 then return true end end
+	end
+	return false
 end
 
 local function _buildRequiredCounts(list)
@@ -453,7 +544,7 @@ function ItemPurchaseThink()
 		local ok, newBuild = pcall(dofile, GetScriptDirectory().."/BotLib/"..heroFile)
 		if ok and newBuild ~= nil and newBuild['sBuyList'] ~= nil then
 			BotBuild = newBuild
-			sPurchaseList = newBuild['sBuyList']
+			sPurchaseList = MetaBuyList(botName, bot, newBuild['sBuyList'])
 			sItemSellList = newBuild['sSellList']
 		else
 			sPurchaseList = {}
@@ -575,7 +666,7 @@ function ItemPurchaseThink()
 		local ok, newBuild = pcall(dofile, GetScriptDirectory().."/BotLib/"..heroFile)
 		if ok and newBuild ~= nil and newBuild['sBuyList'] ~= nil then
 			BotBuild = newBuild
-			sPurchaseList = newBuild['sBuyList']
+			sPurchaseList = MetaBuyList(botName, bot, newBuild['sBuyList'])
 			sItemSellList = newBuild['sSellList']
 		end
 
@@ -658,7 +749,14 @@ function ItemPurchaseThink()
 	-- try to recover own dropped items (generic, not only for bear)
 	local dropped = GetDroppedItemList()
 	for _, d in pairs(dropped) do
-		if d ~= nil and d.owner == bot and d.item ~= nil and not string.find(d.item:GetName(), 'token') then
+		-- Not what it dropped itself to free the backpack (Riki dropped and
+		-- picked up his Magic Stick every 3 s, bot vs bot 9102944605), nor
+		-- the early consumables that drop is for.
+		local dName = d ~= nil and d.item ~= nil and d.item:GetName() or ''
+		local onPurpose = bot._droppedOnPurpose and bot._droppedOnPurpose[dName]
+		if d ~= nil and d.owner == bot and d.item ~= nil and not string.find(dName, 'token')
+		and not (onPurpose and DotaTime() - onPurpose < 600)
+		and not (Item and Item['tEarlyConsumableItem'] and Utils.HasValue(Item['tEarlyConsumableItem'], dName)) then
 			local dist = GetUnitToLocationDistance(bot, d.location)
 			if dist > 200 and dist < 1000 then
 				bot:Action_MoveToLocation(d.location)
@@ -733,13 +831,22 @@ function ItemPurchaseThink()
 	end
 
 	--买小净化
+	-- Not while one waits in the stash (it bought one per check until the
+	-- courier came), the laning stage only (it ran all game), at most one a
+	-- minute, not with a Bottle or a big mana pool.
 	if J.GetMP(bot) < 0.3
 	and botDistanceFromFountain > 2000
 	and botCourierValue == 0
+	and botStashValue == 0
+	and DotaTime() < 15 * 60
+	and bot:GetMaxMana() < 1200
+	and bot:FindItemSlot('item_bottle') < 0
+	and DotaTime() - (bot._clarityBuyT or -math.huge) > 60
 	and GetItemStockCount('item_clarity') > 1
 	and Item.GetItemCharges(bot, 'item_clarity') <= 0
 	and botGold >= GetItemCost( "item_clarity" )
 	then
+		bot._clarityBuyT = DotaTime()
 		bot.hasBuyClarity = true
 		bot:ActionImmediate_PurchaseItem( "item_clarity" )
 	end
@@ -770,8 +877,7 @@ function ItemPurchaseThink()
 	-- Init Healing Items in Lane; works for now
 	if J.IsInLaningPhase()
 	then
-		if botLevel < 6
-		and bot:IsAlive()
+		if bot:IsAlive()
 		and botCourierValue == 0
 		and bot:FindItemSlot('item_flask') < 0
 		and bot:FindItemSlot('item_tango') < 0
@@ -785,9 +891,20 @@ function ItemPurchaseThink()
 		and not bot:HasModifier('modifier_warlock_shadow_word')
 		and not IsThereHealingInStash(bot)
 		and Item.GetEmptyInventoryAmount(bot) >= 1
-		and J.GetHP(bot) < 0.5
+		and J.GetHP(bot) < 0.55
 		then
 			local partner = J.GetLanePartner(bot)
+			-- Simple rule first: a salve (or tangos if none in stock) keeps the
+			-- hero in lane instead of walking/teleporting home.
+			if Item.GetItemCharges(bot, 'item_flask') <= 0 and botGold >= GetItemCost('item_flask') and GetItemStockCount('item_flask') >= 1 then
+				bot:ActionImmediate_PurchaseItem('item_flask')
+				print('[Items] '..botName..' buys a salve to stay in lane')
+				partner = nil
+				return
+			elseif Item.GetItemCharges(bot, 'item_tango') <= 0 and botGold >= GetItemCost('item_tango') then
+				bot:ActionImmediate_PurchaseItem('item_tango')
+				return
+			end
 
 			if bot:GetHealthRegen() <= 10
 			then
@@ -857,31 +974,42 @@ function ItemPurchaseThink()
 	end
 
 	-- Observer and Sentry Wards
-	if J.GetPosition(bot) == 4 and DotaTime() > 300 and botWorth < 25000
+	-- Supports keep the map lit: both buy observers, sentries after 5 min.
+	if J.GetPosition(bot) >= 4 and botWorth < 30000 and currentTime > buyWardTime + 2
+	and botCourierValue == 0
 	then
-		local wardType = 'item_ward_sentry'
-
-		if GetItemStockCount(wardType) > 1
-		and botGold >= GetItemCost(wardType)
-		and Item.GetEmptyInventoryAmount(bot) >= 2
-		and Item.GetItemCharges(bot, wardType) < 1
-		and botCourierValue == 0
-		then
-			bot:ActionImmediate_PurchaseItem(wardType)
+		local function WardCharges(name)
+			local n = Item.GetItemCharges(bot, name)
+			local disp = bot:FindItemSlot('item_ward_dispenser')
+			if disp >= 0 then
+				local d = bot:GetItemInSlot(disp)
+				local ok, c = pcall(function()
+					if name == 'item_ward_observer' then return d:GetCurrentCharges() end
+					return d:GetSecondaryCharges()
+				end)
+				if ok and c then n = n + c end
+			end
+			return n
 		end
-	end
-
-	if J.GetPosition(bot) == 5 and botWorth < 25000
-	then
-		local wardType = 'item_ward_observer'
-
-		if GetItemStockCount(wardType) > 1
-		and botGold >= GetItemCost(wardType)
-		and Item.GetEmptyInventoryAmount(bot) >= 2
-		and Item.GetItemCharges(bot, wardType) < 2
-		and botCourierValue == 0
+		local function CanHold(name)
+			return Item.GetEmptyInventoryAmount(bot) >= 1 or bot:FindItemSlot(name) >= 0 or bot:FindItemSlot('item_ward_dispenser') >= 0
+		end
+		local nObsWanted = J.GetPosition(bot) == 5 and 3 or 2
+		local nSentryWanted = currentTime > 300 and (J.GetPosition(bot) == 4 and 2 or 1) or 0
+		if GetItemStockCount('item_ward_observer') >= 1
+		and botGold >= GetItemCost('item_ward_observer')
+		and WardCharges('item_ward_observer') < nObsWanted
+		and CanHold('item_ward_observer')
 		then
-			bot:ActionImmediate_PurchaseItem(wardType)
+			bot:ActionImmediate_PurchaseItem('item_ward_observer')
+			buyWardTime = currentTime
+		elseif GetItemStockCount('item_ward_sentry') >= 1
+		and botGold >= GetItemCost('item_ward_sentry') + 100
+		and WardCharges('item_ward_sentry') < nSentryWanted
+		and CanHold('item_ward_sentry')
+		then
+			bot:ActionImmediate_PurchaseItem('item_ward_sentry')
+			buyWardTime = currentTime
 		end
 	end
 
@@ -1019,7 +1147,7 @@ function ItemPurchaseThink()
 	-- Move wards to backpack when not actively warding to free up a main slot.
 	-- Move them back to main inventory when entering ward mode.
 	if J.GetPosition(bot) >= 4 and currentTime > (bot._lastWardSwapTime or 0) + 3 then
-		local bIsWarding = botMode == BOT_MODE_WARD
+		local bIsWarding = botMode == BOT_MODE_WARD or (bot._wardWantedUntil or -99) > currentTime
 		local tWardNames = { 'item_ward_observer', 'item_ward_sentry', 'item_ward_dispenser' }
 
 		for _, wardName in ipairs(tWardNames) do
@@ -1037,8 +1165,9 @@ function ItemPurchaseThink()
 							end
 						end
 					end
-				else
-					-- Move ward from main inventory (0-5) to backpack if backpack has space
+				elseif false then
+					-- Disabled: hiding wards in the backpack put them on a 6 s
+					-- cooldown every time the ward mode wanted to plant them.
 					if wardSlot >= 0 and wardSlot <= 5 then
 						for bpSlot = 6, 8 do
 							local bpItem = bot:GetItemInSlot(bpSlot)
@@ -1103,6 +1232,146 @@ function ItemPurchaseThink()
 		bot.fullInvCheck = currentTime
 	end
 
+	-- Late game with a full inventory: sell the cheapest filler item so the
+	-- next big item (or Moon Shard / Blessing) has room. Meta builds have no
+	-- sell list, so without this the inventory stayed full of wands/bracers.
+	-- What every bot holds, every 5 game minutes (to check builds from the log).
+	if DotaTime() > 0 and math.floor(DotaTime() / 300) ~= bot._holdLogSlot then
+		bot._holdLogSlot = math.floor(DotaTime() / 300)
+		local held = {}
+		for i = 0, 16 do
+			local it = bot:GetItemInSlot(i)
+			if it then held[#held + 1] = i..':'..string.gsub(it:GetName(), 'item_', '') end
+		end
+		print('[Items] '..botName..' holds '..table.concat(held, ' ')..' | gold '..botGold..', next '..tostring(bot.currBuyingItemInPurchaseList))
+	end
+	-- What waits for a slot: the item being bought, or the dearest one in
+	-- the stash (bought with no room). The cap was 2200 whatever came next,
+	-- so a late core with nine big items never sold one: Troll held Dragon
+	-- Lance and older items with MKB and Scepter in the build at 70:00
+	-- (9106279973). Now the cheapest item cheaper than what waits can go.
+	local waitCost, waitName = 0, nil
+	if bot.currBuyingItemInPurchaseList ~= nil then
+		waitCost, waitName = GetItemCost(bot.currBuyingItemInPurchaseList) or 0, bot.currBuyingItemInPurchaseList
+	end
+	for slot = 9, 14 do
+		local st = bot:GetItemInSlot(slot)
+		if st ~= nil then
+			local c = GetItemCost(st:GetName()) or 0
+			if c > waitCost then waitCost, waitName = c, st:GetName() end
+		end
+	end
+	if botWorth > 14000 and currentTime > (bot._fillerSellT or -99) + 2
+	and (botDistanceFromFountain <= 400 or bot:DistanceFromSecretShop() <= 200)
+	and Item.GetEmptyInventoryAmount(bot) == 0
+	and (botGold >= 2000 or waitCost >= 2000)
+	then
+		bot._fillerSellT = currentTime
+		local tKeep = { item_tpscroll = true, item_ward_observer = true, item_ward_sentry = true, item_ward_dispenser = true,
+			item_dust = true, item_smoke_of_deceit = true, item_gem = true, item_rapier = true, item_aegis = true,
+			item_cheese = true, item_refresher_shard = true, item_moon_shard = true, item_aghanims_shard = true,
+			item_famango = true, item_great_famango = true, item_greater_famango = true }
+		-- The cheapest of the nine slots goes; one over 2200 only when what
+		-- waits costs 1.15x it (Battle Fury 4100 for MKB 4975, not BKB for
+		-- a Scepter).
+		local sellSlot, sellCost = nil, math.max(2200, waitCost)
+		for slot = 0, 8 do
+			local it = bot:GetItemInSlot(slot)
+			if it ~= nil then
+				local name = it:GetName()
+				local cost = GetItemCost(name)
+				local isBoots = string.find(name, 'boots') or string.find(name, 'treads') or string.find(name, 'greaves')
+				local needed = (bot.currBuyingRequiredCounts and bot.currBuyingRequiredCounts[name]) or _plannedComponent(name)
+				local dearOk = cost < 2200 or waitCost >= cost * 1.15
+				if not tKeep[name] and not isBoots and not needed and not string.find(name, 'token')
+				and cost > 0 and cost < sellCost and dearOk then -- (neutral items cost 0 and can't be sold)
+					sellSlot, sellCost = slot, cost
+				end
+			end
+		end
+		if sellSlot ~= nil then
+			print('[Items] '..botName..' sells '..bot:GetItemInSlot(sellSlot):GetName()..' to make room'..(waitName and (' for '..waitName) or ''))
+			bot:ActionImmediate_SellItem(bot:GetItemInSlot(sellSlot))
+		elseif DotaTime() - (bot._fullInvLogT or -math.huge) > 120 then
+			bot._fullInvLogT = DotaTime()
+			local held = {}
+			for i = 0, 16 do
+				local it = bot:GetItemInSlot(i)
+				if it then held[#held + 1] = i..':'..string.gsub(it:GetName(), 'item_', '') end
+			end
+			print('[Items] '..botName..' inventory full, nothing to sell for '..tostring(waitName)..' | holds '..table.concat(held, ' '))
+		end
+	end
+
+	-- Late game: early items go at any shop once 4 big items are there, full
+	-- inventory or not (meta builds have no sell list: Weaver kept Falcon
+	-- Blade and Magic Stick at 60:00 with 16k, bot vs bot 9103068510).
+	if currentTime > (bot._junkSellT or -99) + 0.5
+	and (botWorth >= 15000 or currentTime > 40 * 60)
+	and (botDistanceFromFountain <= 400 or bot:DistanceFromSecretShop() <= 200)
+	then
+		bot._junkSellT = currentTime
+		local big = 0
+		for slot = 0, 8 do
+			local it = bot:GetItemInSlot(slot)
+			if it ~= nil and GetItemCost(it:GetName()) >= 2500 then big = big + 1 end
+		end
+		if big >= 4 then
+			local tJunk = { item_magic_stick = true, item_magic_wand = true, item_falcon_blade = true, item_wraith_band = true,
+				item_bracer = true, item_null_talisman = true, item_quelling_blade = true, item_orb_of_venom = true,
+				item_orb_of_frost = true, item_ring_of_basilius = true, item_soul_ring = true, item_buckler = true,
+				item_orb_of_corrosion = true, item_ring_of_protection = true, item_branches = true, item_circlet = true,
+				item_slippers = true, item_mantle = true, item_gauntlets = true, item_infused_raindrop = true,
+				item_fluffy_hat = true, item_blight_stone = true, item_stout_shield = true, item_wind_lace = true }
+			for slot = 0, 8 do
+				local it = bot:GetItemInSlot(slot)
+				if it ~= nil then
+					local name = it:GetName()
+					local needed = (bot.currBuyingRequiredCounts and bot.currBuyingRequiredCounts[name]) or _plannedComponent(name)
+					if tJunk[name] and not needed then
+						print('[Items] '..botName..' sells '..name..' (late game, '..big..' big items)')
+						bot:ActionImmediate_SellItem(it)
+						break
+					end
+				end
+			end
+		end
+	end
+
+	-- Main slots full and cheap leftovers in the backpack (they do nothing
+	-- there): sell them at a shop, whatever the networth - the sells above
+	-- wait for 14-15k or four big items, and Dragon Knight at 11.7k carried
+	-- three dead items into the late game (9105689895). Not wards, TPs,
+	-- consumables, parts of the item being built, or anything over 1200.
+	if currentTime > (bot._bpSellT or -99) + 0.5 and DotaTime() > 15 * 60
+	and (botDistanceFromFountain <= 400 or bot:DistanceFromSecretShop() <= 200) then
+		bot._bpSellT = currentTime
+		local mainFull = true
+		for slot = 0, 5 do if bot:GetItemInSlot(slot) == nil then mainFull = false break end end
+		if mainFull then
+			local tKeep = { item_tpscroll = true, item_ward_observer = true, item_ward_sentry = true, item_ward_dispenser = true,
+				item_dust = true, item_smoke_of_deceit = true, item_gem = true, item_cheese = true, item_refresher_shard = true,
+				item_aegis = true, item_famango = true, item_great_famango = true, item_greater_famango = true,
+				item_moon_shard = true, item_aghanims_shard = true, item_blood_grenade = true, item_bottle = true }
+			local sellSlot, sellCost = nil, 1201
+			for slot = 6, 8 do
+				local it = bot:GetItemInSlot(slot)
+				if it ~= nil then
+					local name = it:GetName()
+					local cost = GetItemCost(name)
+					local needed = (bot.currBuyingRequiredCounts and bot.currBuyingRequiredCounts[name]) or _plannedComponent(name)
+					local consumable = string.find(name, 'flask') or string.find(name, 'clarity') or string.find(name, 'tango')
+						or string.find(name, 'enchanted_mango') or string.find(name, 'faerie_fire') or string.find(name, 'token')
+					if not tKeep[name] and not needed and not consumable and cost > 0 and cost < sellCost then sellSlot, sellCost = slot, cost end
+				end
+			end
+			if sellSlot ~= nil then
+				print('[Items] '..botName..' sells '..bot:GetItemInSlot(sellSlot):GetName()..' from the backpack (main slots full)')
+				bot:ActionImmediate_SellItem(bot:GetItemInSlot(sellSlot))
+			end
+		end
+	end
+
 	--出售过渡装备
 	local countEmptyBackpack = Utils.CountBackpackEmptySpace(bot)
 	if currentTime > bot.sell_time + 0.5
@@ -1142,17 +1411,37 @@ function ItemPurchaseThink()
 		bot:ActionImmediate_SellItem(bot:GetItemInSlot(bot:FindItemSlot('item_mask_of_madness')))
 	end
 
-	-- Cores drop normal/great lotuses after 30min to free up slots for real items.
-	-- Greater lotus (item_greater_famango) is kept by everyone — too valuable to drop.
-	if currentTime > 30 * 60 and J.IsCore(bot) then
-		local tDropLotus = { 'item_famango', 'item_great_famango' }
-		for _, lotusName in ipairs(tDropLotus) do
+	-- Cores free the slot of a normal/great lotus after 30 min by eating it
+	-- (on the most hurt ally within 600, else on themselves). Dropping it made
+	-- SF drop it, pick it up again and drop it again, over and over.
+	-- Greater lotus (item_greater_famango) is kept by everyone.
+	if currentTime > 30 * 60 and J.IsCore(bot) and not bot:IsChanneling() and not J.CanNotUseAction(bot) then
+		for _, lotusName in ipairs({ 'item_famango', 'item_great_famango' }) do
 			local slot = bot:FindItemSlot(lotusName)
-			if slot >= 0 then
-				bot:Action_DropItem(bot:GetItemInSlot(slot), bot:GetLocation())
-				print("[Item] Core "..botName.." dropped "..lotusName.." (past 30min)")
+			if slot >= 0 and slot <= 5 then
+				local item = bot:GetItemInSlot(slot)
+				if item and item:IsFullyCastable() and (bot._lotusEatT or -math.huge) < currentTime - 2 then
+					local target, low = bot, J.GetHP(bot)
+					for i = 1, 5 do
+						local m = GetTeamMember(i)
+						if m and m:IsAlive() and m ~= bot and GetUnitToUnitDistance(bot, m) < 600 and J.GetHP(m) < low then target, low = m, J.GetHP(m) end
+					end
+					bot._lotusEatT = currentTime
+					bot:Action_UseAbilityOnEntity(item, target)
+					print('[Items] '..botName..' uses its '..lotusName..' on '..target:GetUnitName()..' (slot for real items)')
+				end
+				break
 			end
 		end
+	end
+
+	-- Between two purchases: adapt the plan to the drafts and the game state
+	-- (also once the planned build is finished).
+	if ItemStrategy ~= nil and not Role.IsPvNMode()
+	and bot.currBuyingItemInPurchaseList == nil and #bot.currBuyingBasicItemList == 0
+	then
+		ItemStrategy.Think(bot, J.GetPosition(bot), bot.purchaseListInReverseOrder)
+		if ItemStrategy.LateGame then ItemStrategy.LateGame(bot, J.GetPosition(bot), bot.purchaseListInReverseOrder) end
 	end
 
 	if #bot.purchaseListInReverseOrder == 0 then
@@ -1192,7 +1481,56 @@ function ItemPurchaseThink()
 			return
 		end
 
+		-- One pair of upgraded boots is enough (Axe built two Phase Boots).
+		local tBootUpgrades = { item_phase_boots = true, item_power_treads = true, item_arcane_boots = true, item_tranquil_boots = true }
+		while #bot.purchaseListInReverseOrder > 0 and tBootUpgrades[bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder]] do
+			local bHasUpgrade = false
+			for slot = 0, 16 do
+				local it = bot:GetItemInSlot(slot)
+				if it ~= nil and (tBootUpgrades[it:GetName()] or it:GetName() == 'item_guardian_greaves'
+					or it:GetName() == 'item_travel_boots' or it:GetName() == 'item_travel_boots_2' or it:GetName() == 'item_boots_of_bearing') then
+					bHasUpgrade = true
+				end
+			end
+			if not bHasUpgrade then break end
+			print('[Items] '..botName..' already has boots, skipping '..bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder])
+			bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder] = nil
+		end
+		if #bot.purchaseListInReverseOrder == 0 then
+			_resetCurrentTarget()
+			bot:SetNextItemPurchaseValue(0)
+			return
+		end
+
+		-- A big item the hero already owns (or finished earlier) isn't bought
+		-- again (WK bought two Phase Boots in a row).
+		while #bot.purchaseListInReverseOrder > 0 do
+			local nextItem = bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder]
+			local owned = bot:FindItemSlot(nextItem) >= 0 or (bot.completedItems and bot.completedItems[nextItem])
+				or _insideOwnedUpgrade(nextItem)
+			if GetItemCost(nextItem) >= 1000 and owned and nextItem ~= 'item_aghanims_shard' then
+				print('[Items] '..botName..' already has '..nextItem..', skipping it')
+				bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder] = nil
+			else
+				break
+			end
+		end
+		if #bot.purchaseListInReverseOrder == 0 then
+			_resetCurrentTarget()
+			bot:SetNextItemPurchaseValue(0)
+			return
+		end
+
+		bot.rebuildCount = 0
+		bot.countInvCheck = 0
+		if ItemStrategy ~= nil and ItemStrategy.ReviewNext and not Role.IsPvNMode() then
+			ItemStrategy.ReviewNext(bot, J.GetPosition(bot), bot.purchaseListInReverseOrder)
+		end
 		bot.currBuyingItemInPurchaseList = bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder]
+		-- Item.GetBasicItems keeps "the last skipped owned item" on the bot to
+		-- handle doubled components; left over from an earlier item it made an
+		-- owned Sange get bought again for Kaya and Sange.
+		bot.sLastRepeatItem = nil
 		local basicItemTable = Item.GetBasicItems( { bot.currBuyingItemInPurchaseList } )
 		-- original behavior: reverse-half interleave to spread purchases
 		for i = 1, math.ceil( #basicItemTable / 2 )
@@ -1200,16 +1538,32 @@ function ItemPurchaseThink()
 			bot.currBuyingBasicItemList[i] = basicItemTable[#basicItemTable-i+1]
 			bot.currBuyingBasicItemList[#basicItemTable-i+1] = basicItemTable[i]
 		end
+		-- Stat components first, the recipe last (the list is bought from the
+		-- end): the hero gets the stats early and the gold isn't stuck in a recipe.
+		do
+			local recipes, others = {}, {}
+			for _, name in ipairs(bot.currBuyingBasicItemList) do
+				if string.find(name, 'item_recipe_') then table.insert(recipes, name) else table.insert(others, name) end
+			end
+			local ordered = {}
+			for _, name in ipairs(recipes) do table.insert(ordered, name) end
+			for _, name in ipairs(others) do table.insert(ordered, name) end
+			bot.currBuyingBasicItemList = ordered
+		end
 		bot.currBuyingBasicItemRefList = Utils.Deepcopy(bot.currBuyingBasicItemList)
 		-- build the required counts map for dedupe and re-buy-missing
-		bot.currBuyingRequiredCounts = _buildRequiredCounts(bot.currBuyingBasicItemRefList)
+		bot.currBuyingRequiredCounts = _fullBasicCounts(bot.currBuyingItemInPurchaseList)
 		-- proactively drop already-satisfied components to avoid overbuying
 		_popIfNoLongerNeeded()
 	end
 
 	if #bot.currBuyingBasicItemList == 0
 	then
-		if Item.IsItemInHero( bot.currBuyingItemInPurchaseList )
+		-- Done also when it went straight into a bigger item (Yasha + Kaya
+		-- merge into Yasha and Kaya the moment Kaya is done: SF then "rebuilt"
+		-- the Kaya and bought another Yasha).
+		local mergedIn = _insideOwnedUpgrade(bot.currBuyingItemInPurchaseList)
+		if Item.IsItemInHero( bot.currBuyingItemInPurchaseList ) or mergedIn
 			or bot.currBuyingItemInPurchaseList == "item_aghanims_shard"
 			or (
 				bot == Utils.GetLoneDruid(bot).hero
@@ -1217,15 +1571,22 @@ function ItemPurchaseThink()
 				and Item.GetItemTotalWorthInSlots(Utils.GetLoneDruid(bot).bear) < 28000
 				and Item.IsItemInTargetHero(bot.currBuyingItemInPurchaseList, Utils.GetLoneDruid(bot).bear)
 			)
-			or bot.countInvCheck > (GetGameMode() == GAMEMODE_ARDM and 30 or 3 * 60) -- ARDM: 30s timeout, normal: 3min
+			or (bot.countInvCheck > 30 and not _holdsPartOf(bot.currBuyingItemInPurchaseList)) -- can't assemble it: move on, unless we hold parts of it
+			or bot.countInvCheck > 120 -- hard limit either way
 		then
 			-- skip it and continue next
+			if Item.IsItemInHero( bot.currBuyingItemInPurchaseList ) or mergedIn then
+				bot.completedItems = bot.completedItems or {}
+				bot.completedItems[bot.currBuyingItemInPurchaseList] = true
+			end
 			bot.countInvCheck = 0
 			_resetCurrentTarget()
 			bot.purchaseListInReverseOrder[#bot.purchaseListInReverseOrder] = nil
 		elseif currentTime > bot.lastInvCheck + 1.0 then
 			bot.lastInvCheck = currentTime
-			if bot.rebuildCount < 3 and botCourierValue == 0 and botStashValue == 0 and botName ~= "npc_dota_hero_lone_druid" then
+			-- Holding parts of it: keep rebuying what's missing instead of giving up.
+			local nRebuilds = _holdsPartOf(bot.currBuyingItemInPurchaseList) and 10 or 3
+			if bot.rebuildCount < nRebuilds and botCourierValue == 0 and botStashValue == 0 and botName ~= "npc_dota_hero_lone_druid" then
 				bot.rebuildCount = bot.rebuildCount + 1
 				-- try rebuild it based on what's actually missing
 				local newList = Item.GetReducedPurchaseList(bot, bot.currBuyingBasicItemRefList)
@@ -1234,14 +1595,34 @@ function ItemPurchaseThink()
 						bot.currBuyingBasicItemList[#bot.currBuyingBasicItemList+1] = value
 					end
 				end
-				-- refresh counts after rebuild
-				bot.currBuyingRequiredCounts = _buildRequiredCounts(bot.currBuyingBasicItemList)
+				-- Count against the full recipe: a wand missing its second branch
+				-- needs 2 branches, not 1 (the owned branch used to satisfy it).
+				bot.currBuyingRequiredCounts = _fullBasicCounts(bot.currBuyingItemInPurchaseList)
 				_popIfNoLongerNeeded()
-			else
-				-- and can't finish even with lots of gold
-				if botGold > GetItemCost(bot.currBuyingItemInPurchaseList) * 2 and botGold >= 2000 then
-					bot.countInvCheck = bot.countInvCheck + 1
+				-- What it holds (slots 0-16: 15 the TP, 16 the neutral item), to see
+				-- why a rebuild is needed: Vengeful rebought a Buckler for Vladmir
+				-- twice in 35 s, nothing in the log said where the first went
+				-- (9105606782).
+				local held = {}
+				for i = 0, 16 do
+					local it = bot:GetItemInSlot(i)
+					if it then held[#held + 1] = i..':'..string.gsub(it:GetName(), 'item_', '') end
 				end
+				print('[Items] '..botName..' rebuilding '..tostring(bot.currBuyingItemInPurchaseList)..', missing: '..table.concat(bot.currBuyingBasicItemList, ', ')..' | holds '..table.concat(held, ' '))
+				-- The same parts missing again after a rebuild: buying them a third
+				-- time won't assemble it (they go somewhere else) - drop the item.
+				local key = tostring(bot.currBuyingItemInPurchaseList)..'|'..table.concat(bot.currBuyingBasicItemList, ',')
+				bot._rebuildSeen = bot._rebuildSeen or {}
+				bot._rebuildSeen[key] = (bot._rebuildSeen[key] or 0) + 1
+				if bot._rebuildSeen[key] >= 2 then
+					print('[Items] '..botName..' gives up on '..tostring(bot.currBuyingItemInPurchaseList)..': the same parts missing after a rebuild')
+					bot.currBuyingBasicItemList = {}
+					bot.countInvCheck = 121
+				end
+			elseif botCourierValue == 0 and botStashValue == 0 then
+				-- Can't finish it: give up after a while instead of blocking
+				-- every later purchase.
+				bot.countInvCheck = bot.countInvCheck + 1
 			end
 		end
 	elseif #bot.currBuyingBasicItemList > 0
@@ -1294,5 +1675,7 @@ function IsThereHealingInStash(unit)
 end
 
 X.ItemPurchaseThink = ItemPurchaseThink
+print('[Load] item_purchase_generic end')
+
 
 return X

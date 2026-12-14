@@ -1,5 +1,12 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] ability_item_usage_generic start')
 local X = {}
 local bot = GetBot()
+local KillCombo = require(GetScriptDirectory()..'/FunLib/kill_combo')
+local FarmSpells = require(GetScriptDirectory()..'/FunLib/farm_spells')
+local SupportSkills = require(GetScriptDirectory()..'/FunLib/support_skills')
+local SafeCall = require(GetScriptDirectory()..'/FunLib/safe_call')
+local Objectives = require(GetScriptDirectory()..'/FunLib/objectives')
 local botName = bot:GetUnitName()
 if bot == nil or bot:IsInvulnerable() or not bot:IsHero() or not string.find(botName, "hero") or bot:IsIllusion() then return end
 if not bot.frameProcessTime then bot.frameProcessTime = 0.1 end
@@ -1407,6 +1414,25 @@ X.ConsiderItemDesire["item_black_king_bar"] = function( hItem )
 end
 
 
+-- BKB only in a real fight: hit by a hero in the last 2 s, rooted/silenced,
+-- or going in on 2+ real enemy heroes. SF popped it while farming a camp.
+do
+	local ConsiderBkbBase = X.ConsiderItemDesire["item_black_king_bar"]
+	X.ConsiderItemDesire["item_black_king_bar"] = function( hItem )
+		local nDesire, hTarget, sType, sMotive = ConsiderBkbBase( hItem )
+		if nDesire and nDesire > 0 then
+			local real = 0
+			for _, e in pairs(J.GetNearbyHeroes(bot, 900, true, BOT_MODE_NONE)) do
+				if J.IsValidHero(e) and not J.IsSuspiciousIllusion(e) then real = real + 1 end
+			end
+			local inFight = bot:WasRecentlyDamagedByAnyHero(2.0) or bot:IsRooted() or bot:IsSilenced()
+				or (real >= 2 and J.IsGoingOnSomeone(bot))
+			if not inFight or real == 0 then return BOT_ACTION_DESIRE_NONE end
+		end
+		return nDesire, hTarget, sType, sMotive
+	end
+end
+
 --刃甲
 X.ConsiderItemDesire["item_blade_mail"] = function( hItem )
 
@@ -1445,6 +1471,12 @@ end
 
 --跳刀
 X.ConsiderItemDesire["item_blink"] = function( hItem )
+	-- SF blinks in only as part of his BKB + Blink + Requiem combo (hero
+	-- file); escapes are fine.
+	if bot:GetUnitName() == 'npc_dota_hero_nevermore' and not J.IsRetreating(bot) then
+		local r = bot:GetAbilityByName('nevermore_requiem')
+		if r and r:GetLevel() > 0 then return BOT_ACTION_DESIRE_NONE end
+	end
 	local nCastRange = 1200
 	if hItem:GetName() == 'item_arcane_blink' then
 		nCastRange = 1400
@@ -1598,7 +1630,15 @@ X.ConsiderItemDesire["item_blink"] = function( hItem )
 				end
 			end
 
-			if (#nInRangeAlly >= nNearbyEnemyHeroCount and bWeAreStronger) then
+			-- By strength at the target with this hero there, not heads: Legion
+			-- (18k) never blinked onto a lone Zeus - the allies near him were 0
+			-- (she wasn't there yet) against 1 enemy (bot vs bot 9103068510).
+			local bStrong = false
+			if Objectives and Objectives.FightAt then
+				local okF, r = pcall(Objectives.FightAt, botTarget:GetLocation(), bot, false, true)
+				bStrong = okF and r ~= nil and r >= 1.2
+			end
+			if bStrong or (#nInRangeAlly >= nNearbyEnemyHeroCount and bWeAreStronger) then
 				local nDistance = Min(nCastRange, GetUnitToUnitDistance(bot, botTarget))
 				local vLocation = J.GetUnitTowardDistanceLocation(bot, botTarget, nDistance) + RandomVector(150)
 				if IsLocationPassable(vLocation) then
@@ -3422,6 +3462,21 @@ X.ConsiderItemDesire["item_mjollnir"] = function( hItem )
 
 	local nNearbyAllyList = J.GetNearbyHeroes(bot, nCastRange + 100, false, BOT_MODE_NONE);
 
+	-- Static Charge on self when fighting illusions (PL, TB, Naga, CK...):
+	-- every hit on the bot zaps the illusions around it.
+	if not bot:HasModifier( "modifier_item_mjollnir_static" )
+	then
+		local nIllusions = 0
+		for _, unit in pairs( bot:GetNearbyHeroes( 700, true, BOT_MODE_NONE ) or {} )
+		do
+			if J.IsValid( unit ) and unit:IsIllusion() then nIllusions = nIllusions + 1 end
+		end
+		if nIllusions >= 2
+		then
+			return BOT_ACTION_DESIRE_HIGH, bot, sCastType, 'static charge vs illusions'
+		end
+	end
+
 	--团战中对被攻击频率最高的用
 	if J.IsInTeamFight( bot, 900 )
 	then
@@ -3650,7 +3705,8 @@ end
 
 --银月
 X.ConsiderItemDesire["item_moon_shard"] = function( hItem )
-	if bot:GetNetWorth() < 18000 or Utils.CountBackpackEmptySpace(bot) >= 3
+	-- Eat it right away (it used to wait for a full backpack, so it sat unused).
+	if bot:GetNetWorth() < 15000
 	then
 		return BOT_ACTION_DESIRE_NONE
 	end
@@ -4063,6 +4119,8 @@ end
 -- 7.41: Refresher Orb only refreshes ABILITIES, not items.
 -- Do not add logic that chains Refresher with item re-use (e.g. BKB).
 X.ConsiderItemDesire["item_refresher"] = function( hItem )
+	-- SF: only as Requiem -> Refresher -> Requiem (hero file).
+	if bot:GetUnitName() == 'npc_dota_hero_nevermore' then return BOT_ACTION_DESIRE_NONE end
 
 	local nCastRange = 1000
 	local sCastType = 'none'
@@ -5021,6 +5079,21 @@ end
 --TP
 if bot.useProphetTP == nil then bot.useProphetTP = false end
 if bot.ProphetTPLocation == nil then bot.ProphetTPLocation = bot:GetLocation() end
+-- Laning: heroes stay in lane and heal with regen, lotuses and the courier
+-- instead of teleporting home (unless close to dying).
+function X.StayInLaneToHeal()
+	if DotaTime() > 12 * 60 or not J.IsInLaningPhase() then return false end
+	if J.GetHP(bot) < 0.15 then return false end
+	if #J.GetNearbyHeroes(bot, 1200, true, BOT_MODE_NONE) > 0 then return false end
+	for _, name in ipairs({ 'item_flask', 'item_tango', 'item_famango', 'item_great_famango', 'item_greater_famango',
+		'item_bottle', 'item_faerie_fire', 'item_magic_wand', 'item_clarity' }) do
+		local slot = bot:FindItemSlot(name)
+		if slot >= 0 and slot <= 8 then return true end
+	end
+	-- Can buy a salve: the courier brings it.
+	return bot:GetGold() >= GetItemCost('item_flask') and GetItemStockCount('item_flask') >= 1
+end
+
 X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 
 	if nMode == BOT_MODE_RUNE
@@ -5069,7 +5142,13 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 
 	if bot:GetLevel() > 12 and bot:DistanceFromFountain() < 600 then nMinTPDistance = nMinTPDistance + 600 end
 
+	-- The laning TP is for the laning stage: at 80:00 a hero briefly in the
+	-- laning mode teleported to its starting lane, off the team's finish
+	-- (Riki 6 times, Legion Commander and Spectre 6 each, bot vs bot
+	-- 9105279794).
 	if nMode == BOT_MODE_LANING
+	and DotaTime() < 12 * 60
+	and not (Objectives and Objectives.TeamPlanLane and Objectives.TeamPlanLane())
 	then
 		hEffectTarget, shouldTp = X.GetLaningTPLocation(bot, nMinTPDistance, botLocation)
 		sCastMotive = '出去发育'
@@ -5091,13 +5170,29 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 		end
 	end
 
-	-- Go complete items
-	if X.IsInvFull(bot) and X.GetNumStashItem(bot) >= 1
+	-- Go complete items. Once per stash/inventory state: with every slot
+	-- full and nothing that combines, the trip changes nothing and came back
+	-- every TP cooldown (Undying teleported home 14 times in the last 33
+	-- minutes, at 64-100% HP, off Dire's base at 30k ahead; bot vs bot
+	-- 9105279794). The mode check was 'or' (always true): not while
+	-- pushing, fighting or in the team's siege/finish.
+	local stashSig = nil
+	if X.IsInvFull(bot) and X.GetNumStashItem(bot) >= 1 then
+		local names = {}
+		for i = 0, 14 do
+			local it = bot:GetItemInSlot(i)
+			names[#names + 1] = it and it:GetName() or '-'
+		end
+		stashSig = table.concat(names, ',')
+	end
+	if stashSig and stashSig ~= bot._stashTpSig
 	and (X.IsThereRecipeInStash(bot) or (bot:GetStashValue() >= 1000 and bot:GetGold() > 1100))
-	and (bot:GetActiveMode() ~= BOT_MODE_PUSH_TOWER_TOP or bot:GetActiveMode() ~= BOT_MODE_PUSH_TOWER_MID or bot:GetActiveMode() ~= BOT_MODE_PUSH_TOWER_BOT or bot:GetActiveMode() ~= BOT_MODE_ATTACK)
+	and nMode ~= BOT_MODE_PUSH_TOWER_TOP and nMode ~= BOT_MODE_PUSH_TOWER_MID and nMode ~= BOT_MODE_PUSH_TOWER_BOT and nMode ~= BOT_MODE_ATTACK
+	and not (Objectives and Objectives.TeamPlanLane and Objectives.TeamPlanLane())
 	and not J.IsInTeamFight(bot, 1000)
 	and nEnemyCount == 0
 	then
+		bot._stashTpSig = stashSig
 		hEffectTarget = J.GetTeamFountain()
 		sCastMotive = '撤退:1'
 
@@ -5235,9 +5330,11 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 
 		if tpLoc ~= nil
 			and GetUnitToLocationDistance( bot, tpLoc ) > nMinTPDistance - 600
+			and ( not ( Objectives and Objectives.CanPushTP ) or Objectives.CanPushTP( bot, nPushLane ) )
 		then
 			hEffectTarget = tpLoc
 			sCastMotive = '前往推塔:'..sLane
+			bot._pushTpLane = nPushLane
 
 			if botName == 'npc_dota_hero_furion'
 			then
@@ -5321,6 +5418,7 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 			and not bot:HasModifier( "modifier_item_urn_heal" )
 			and not bot:HasModifier( "modifier_item_spirit_vessel_heal" )
 			and bot:DistanceFromFountain() > nMinTPDistance
+			and not X.StayInLaneToHeal()
 		then
 			tpLoc = J.GetTeamFountain()
 			sCastMotive = '撤退:1'
@@ -5396,6 +5494,7 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 			and not bot:HasModifier( "modifier_bottle_regeneration" )
 			and not bot:HasModifier( "modifier_tango_heal" )
 			and bot:DistanceFromFountain() > nMinTPDistance - 600
+			and not X.StayInLaneToHeal()
 		then
 			tpLoc = J.GetTeamFountain()
 			sCastMotive = '撤退:3'
@@ -5425,6 +5524,11 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 		and botMP > 0.8
 	then
 		local mostFarmDesireLane, mostFarmDesire = J.GetMostFarmLaneDesire(bot)
+		-- From the fountain: to the wave our farm mode picked, if it picked one.
+		if bot._farmBranch == 'front' and bot._farmLane then mostFarmDesireLane = bot._farmLane end
+		-- Not while the team sieges/finishes a lane (Chaos Knight teleported to
+		-- farm the top as the mid finish started, 9103133622, 30:05).
+		if Objectives and Objectives.TeamPlanLane and Objectives.TeamPlanLane() then mostFarmDesire = 0 end
 
 		if mostFarmDesire > 0.1
 		then
@@ -5475,6 +5579,15 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 		local nNearEnemyList = J.GetNearbyHeroes(bot, 1400, true, BOT_MODE_NONE )
 		local nCreeps= bot:GetNearbyCreeps( 1600, true )
 		local mostFarmDesireLane, mostFarmDesire = J.GetMostFarmLaneDesire(bot)
+		-- Only to the wave our farm mode picked (mode_farm_generic): this
+		-- library pick sent Chaos Knight by TP to the bottom T1 while the farm
+		-- mode had chosen the top, and he walked back (bot vs bot 9103133622).
+		if bot:GetActiveMode() == BOT_MODE_FARM and bot._farmBranch == 'front' and bot._farmLane
+		and not (Objectives and Objectives.TeamPlanLane and Objectives.TeamPlanLane()) then
+			mostFarmDesireLane = bot._farmLane
+		else
+			mostFarmDesire = 0
+		end
 		
 		local isTravelBootsAvailable = false
 		if J.IsItemAvailable( "item_travel_boots" )
@@ -5696,6 +5809,7 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 		and not bot:HasModifier( "modifier_arc_warden_tempest_double" )
 	then
 		if	X.CanJuke()
+			and not X.StayInLaneToHeal()
 			and bot:DistanceFromFountain() > nMinTPDistance + 200
 			and nEnemyCount <= 1 and nAllyCount <= 1
 			and J.GetProperTarget( bot ) == nil
@@ -5817,6 +5931,103 @@ X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
 
 	return BOT_ACTION_DESIRE_NONE
 
+end
+
+-- Cores stay on their lane in the early game (carry until 14:00, mid and
+-- offlane until 10:00): no teleports to help on another lane (home to heal and back to its own lane are fine).
+do
+	local ConsiderTpBase = X.ConsiderItemDesire["item_tpscroll"]
+	X.ConsiderItemDesire["item_tpscroll"] = function( hItem )
+		local nDesire, hTarget, sType, sMotive = ConsiderTpBase( hItem )
+		local nPos = J.GetPosition(bot)
+		-- Home teleport with enemies close enough to interrupt it: walk away
+		-- instead (SF teleported 3 s after being hit, enemies close, and died).
+		if nDesire and nDesire > 0 then
+			local vLoc = hTarget
+			if type(hTarget) == 'table' and hTarget.GetLocation then vLoc = hTarget:GetLocation() end
+			if vLoc and vLoc.x and J.GetDistance(vLoc, J.GetTeamFountain()) < 2500
+			and not Objectives.SafeToTeleport(bot) then
+				return BOT_ACTION_DESIRE_NONE
+			end
+		end
+		local bCoreEarly = (nPos == 1 and DotaTime() < 14 * 60) or ((nPos == 2 or nPos == 3) and DotaTime() < 10 * 60)
+		-- Out on the map in the early game a core teleports only home: DK
+		-- teleported from his lane to another one at 2:30 "to farm" (the
+		-- lane check below compares with the engine's lane, which can differ
+		-- from where the core plays). From the base it can still go to its lane.
+		if nDesire and nDesire > 0 and bCoreEarly and bot:DistanceFromFountain() > 3000 then
+			local vLoc = hTarget
+			if type(hTarget) == 'table' and hTarget.GetLocation then vLoc = hTarget:GetLocation() end
+			if vLoc and vLoc.x and J.GetDistance(vLoc, J.GetTeamFountain()) >= 2500 then
+				return BOT_ACTION_DESIRE_NONE
+			end
+		end
+		if nDesire and nDesire > 0 and bCoreEarly then
+			local vLoc = hTarget
+			if type(hTarget) == 'table' and hTarget.GetLocation then vLoc = hTarget:GetLocation() end
+			if vLoc and vLoc.x then
+				local lane = bot:GetAssignedLane()
+				local tTier1 = { [LANE_TOP] = TOWER_TOP_1, [LANE_MID] = TOWER_MID_1, [LANE_BOT] = TOWER_BOT_1 }
+				local hTower = tTier1[lane] and GetTower(GetTeam(), tTier1[lane])
+				local bHome = J.GetDistance(vLoc, J.GetTeamFountain()) < 2500
+				local bOwnLane = J.GetDistance(vLoc, GetLaneFrontLocation(GetTeam(), lane, 0)) < 3000
+					or (hTower ~= nil and J.GetDistance(vLoc, hTower:GetLocation()) < 3000)
+				if not bHome and not bOwnLane then
+					return BOT_ACTION_DESIRE_NONE
+				end
+			end
+		end
+		-- Supports: before 15:00 another lane only to save a core there (below
+		-- 30% HP and being hit by enemies), not for every skirmish while the
+		-- lane partner is left alone.
+		if nDesire and nDesire > 0 and nPos >= 4 and DotaTime() < 15 * 60 then
+			local vLoc = hTarget
+			if type(hTarget) == 'table' and hTarget.GetLocation then vLoc = hTarget:GetLocation() end
+			if vLoc and vLoc.x and J.GetDistance(vLoc, J.GetTeamFountain()) > 2500
+			and (J.GetDistance(vLoc, GetLaneFrontLocation(GetTeam(), bot:GetAssignedLane(), 0)) > 3000
+				or bot:DistanceFromFountain() > 3000) then -- out on the map: only to save a core
+				local bSave = false
+				for i = 1, 5 do
+					local m = GetTeamMember(i)
+					if m and m ~= bot and m:IsAlive() and J.GetPosition(m) <= 3
+					and J.GetDistance(m:GetLocation(), vLoc) < 1800 and J.GetHP(m) < 0.3
+					and m:WasRecentlyDamagedByAnyHero(2.0) then
+						bSave = true
+					end
+				end
+				if not bSave then return BOT_ACTION_DESIRE_NONE end
+			end
+		end
+		-- A teleport out of the base: 60 s before the next one (Juggernaut
+		-- teleported top -> bottom T2 and walked all the way back), and every
+		-- one is logged with why and from which mode.
+		if nDesire and nDesire > 0 then
+			local vLoc = hTarget
+			if type(hTarget) == 'table' and hTarget.GetLocation then vLoc = hTarget:GetLocation() end
+			if vLoc and vLoc.x then
+				local bHome = J.GetDistance(vLoc, J.GetTeamFountain()) < 2500
+				if not bHome and DotaTime() < (bot._lastFieldTpT or -math.huge) + 60 then
+					return BOT_ACTION_DESIRE_NONE
+				end
+				-- Not into a fight we lose there (Lion teleported back to the
+				-- bottom T1 each respawn and died to Viper and Techies).
+				if not bHome and Objectives and Objectives.FightAt then
+					local okF, r = pcall(Objectives.FightAt, vLoc, bot)
+					if okF and r and r < 0.6 then return BOT_ACTION_DESIRE_NONE end
+				end
+				if (bot._tpLogT or -math.huge) < DotaTime() - 5 then
+					bot._tpLogT = DotaTime()
+					if not bHome then bot._lastFieldTpT = DotaTime() end
+					if type(sMotive) == 'string' and sMotive:find('tower_') and bot._pushTpLane and Objectives and Objectives.NotePushTP then
+						Objectives.NotePushTP(bot, bot._pushTpLane)
+					end
+					print(string.format('[Obj] %s TP to (%d, %d)%s, %s, mode %s', bot:GetUnitName(), vLoc.x, vLoc.y,
+						bHome and ' (home)' or '', tostring(sMotive), tostring(bot:GetActiveMode())))
+				end
+			end
+		end
+		return nDesire, hTarget, sType, sMotive
+	end
 end
 
 
@@ -6644,9 +6855,25 @@ X.ConsiderItemDesire['item_soul_ring'] = function(item)
 	local currMana = bot:GetMana() / bot:GetMaxMana()
 	local currHealth = bot:OriginalGetHealth() / bot:OriginalGetMaxHealth()
 
-	if (aMode == BOT_MODE_FARM or aMode == BOT_MODE_LANING)
-	and currHealth > 0.5 and currMana < 0.5
-	then
+	-- Its mana is gone when the buff ends unspent: only right before a spell
+	-- that needs it, with something to cast it on. DK popped it every time
+	-- it came off cooldown (mana under 50%) and cast nothing: 170 HP lost
+	-- each time.
+	if currHealth <= 0.45 then return BOT_ACTION_DESIRE_NONE end
+	local need = false
+	for i = 0, 5 do
+		local ab = bot:GetAbilityInSlot(i)
+		if ab and not ab:IsNull() and ab:IsTrained() and not ab:IsPassive() and ab:GetCooldownTimeRemaining() == 0 then
+			local cost = ab:GetManaCost()
+			if cost > bot:GetMana() and cost <= bot:GetMana() + 150 then need = true end
+		end
+	end
+	if not need then return BOT_ACTION_DESIRE_NONE end
+	local enemies = J.GetNearbyHeroes(bot, 900, true, BOT_MODE_NONE)
+	local fight = enemies ~= nil and #enemies > 0 and (J.IsGoingOnSomeone(bot) or (bot.forceFightUntil or -math.huge) > DotaTime())
+	local creeps = bot:GetNearbyCreeps(600, true)
+	local farm = aMode == BOT_MODE_FARM and creeps ~= nil and #creeps >= 3 and currMana < 0.3 -- FunLib/farm_spells casts there
+	if fight or farm then
 		return BOT_ACTION_DESIRE_HIGH, hEffectTarget, sCastType, sCastMotive
 	end
 
@@ -6931,9 +7158,11 @@ X.ConsiderItemDesire['item_smoke_of_deceit'] = function(item)
 	local nInRangeEnemy = J.GetNearbyHeroes(bot,nRadius, true, BOT_MODE_NONE)
 	local nInRangeTower = bot:GetNearbyTowers(nRadius, true)
 
-	if DotaTime() < 0 and DotaTime() > -60
-	then
-		return BOT_ACTION_DESIRE_HIGH, hEffectTarget, sCastType, sCastMotive
+	-- Before the horn the smoke belongs to the bounty gank plan
+	-- (FunLib/early_game.lua pops it once the group has gathered). Popping it
+	-- wherever the carrier stands wasted it at our own bounty.
+	if DotaTime() < 30 then
+		return BOT_ACTION_DESIRE_NONE
 	end
 
 	if (nInRangeEnemy ~= nil and #nInRangeEnemy == 0)
@@ -6962,8 +7191,11 @@ X.ConsiderItemDesire['item_smoke_of_deceit'] = function(item)
 		local timeOfDay = J.CheckTimeOfDay()
 		hEffectTarget = bot
 
+		-- Only for a real gank: the team plan's hunt or the gank mode, never in
+		-- the laning stage (roam mode also covers lotus, wards, regrouping).
 		if #nInRangeAlly >= 2
-		and (nMode == BOT_MODE_ROAM
+		and not J.IsInLaningPhase() and DotaTime() > 10 * 60
+		and ((nMode == BOT_MODE_ROAM and bot._teamAction == 'hunt')
 			or nMode == BOT_MODE_GANK)
 		then
 			return BOT_ACTION_DESIRE_HIGH, hEffectTarget, sCastType, sCastMotive
@@ -8382,13 +8614,75 @@ function ItemUsageThink()
 	if not J.IsNoItemIllution(bot) then ItemUsageComplement() end
 end
 
+-- A channel that ends early with nothing disabling us: which mode / action
+-- cut it (Enigma's Black Hole stopped mid-cast, nothing said why,
+-- 9105652499).
+local function WatchChannel()
+	local ch = bot:IsChanneling()
+	local w = bot._chanWatch
+	if ch then
+		if not w then
+			local name, total = '?', 0
+			for i = 0, 23 do
+				local a = bot:GetAbilityInSlot(i)
+				if a and not a:IsNull() and a:IsChanneling() then
+					name = a:GetName()
+					pcall(function() total = a:GetChannelTime() end)
+					break
+				end
+			end
+			bot._chanWatch = { name = name, t = DotaTime(), total = total }
+		end
+	elseif w then
+		bot._chanWatch = nil
+		local held = DotaTime() - w.t
+		local disabled = bot:IsStunned() or bot:IsSilenced() or bot:IsHexed() or bot:IsNightmared() or not bot:IsAlive()
+		if w.total and w.total > 1 and held < w.total - 0.4 and not disabled and w.name ~= 'item_tpscroll' then
+			print(string.format('[Diag] %s: channel of %s ended at %.1f of %.1f s (mode %d, action %s, %d queued)', botName, w.name, held, w.total,
+				bot:GetActiveMode(), tostring(bot:GetCurrentActionType()), bot:NumQueuedActions()))
+		end
+	end
+end
+
 function AbilityUsageThink()
 	if RefreshBotHandle() then return end
 	if bot:IsInvulnerable() or not bot:IsHero() or not bot:IsAlive() or not string.find(botName, "hero") or bot:IsIllusion() then return end
+	pcall(WatchChannel)
+	-- The dodge (mode_evasive_maneuvers wins at 0.99): the engine picked
+	-- the mode but never called its Lua Think - Dragon Knight stood 5 s "in
+	-- mode evasive" and not one "[Dodge]" line in three games. Moved from
+	-- here when that Think hasn't run (it marks bot._evasiveThinkT).
+	if bot:GetActiveMode() == BOT_MODE_EVASIVE_MANEUVERS and DotaTime() - (bot._evasiveThinkT or -math.huge) > 0.2 then
+		if not EvasiveDodge then
+			local okD, D = pcall(require, GetScriptDirectory()..'/FunLib/dodge')
+			EvasiveDodge = okD and D or false
+		end
+		if EvasiveDodge then
+			if not bot._evasiveFallbackLogged then
+				bot._evasiveFallbackLogged = true
+				print('[Diag] '..botName..': evasive mode Think not called by the engine, dodging from AbilityUsageThink')
+			end
+			local okT, moved = pcall(EvasiveDodge.Think, bot)
+			if okT and moved then return end
+		end
+	end
+	-- Inside a Nature's Prophet Sprout: cut or claw out (Objectives.SproutEscape).
+	if Objectives and Objectives.SproutEscape then
+		local okS, did = pcall(Objectives.SproutEscape, bot)
+		if okS and did then return end
+	end
 	if bot.lastAbilityFrameProcessTime == nil then bot.lastAbilityFrameProcessTime = DotaTime() end
 	if DotaTime() > 30 and (DotaTime() - bot.lastAbilityFrameProcessTime < (bot.frameProcessTime * (1 + Customize.ThinkLess))) and bot.isBear == nil then return end
 	bot.lastAbilityFrameProcessTime = DotaTime()
+	-- Kill combo first: spells together on a target they kill together.
+	if not J.IsNoAbilityIllution(bot) and SafeCall('KillCombo.Think', KillCombo.Think, bot) then return end
 	if BotBuild ~= nil and not J.IsNoAbilityIllution(bot) then BotBuild.SkillsComplement() end
+	-- Area spells on camps and waves when the hero's own logic cast nothing.
+	if not J.IsNoAbilityIllution(bot) and SafeCall('FarmSpells.Think', FarmSpells.Think, bot) then return end
+	-- Heal / mana skills on whoever needs them when the hero cast nothing.
+	if not J.IsNoAbilityIllution(bot) then
+		SafeCall('SupportSkills.Think', SupportSkills.Think, bot)
+	end
 end
 
 function BuybackUsageThink()
@@ -8426,5 +8720,7 @@ X.AbilityLevelUpThink = AbilityLevelUpThink
 X.BuybackUsageThink = BuybackUsageThink
 X.AbilityUsageThink = AbilityUsageThink
 X.ItemUsageThink = ItemUsageThink
+print('[Load] ability_item_usage_generic end')
+
 
 return X

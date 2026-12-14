@@ -1,3 +1,5 @@
+-- Load probe (which files stop at load: 20 'error in error handling' at every start).
+print('[Load] mode_secret_shop_generic start')
 local bot = GetBot();
 local botName = bot:GetUnitName();
 if bot == nil or bot:IsInvulnerable() or not bot:IsHero() or not bot:IsAlive() or not string.find(botName, "hero") or bot:IsIllusion() then return end
@@ -29,7 +31,11 @@ function GetDesireHelper()
 		return BOT_MODE_DESIRE_NONE
 	end
 
-	if J.IsFarming(bot) and J.IsPushing(bot) and J.IsDefending(bot) then
+	-- Farming, pushing or defending: the courier brings it (the 'and' here
+	-- never held - Gyrocopter left a camp and a wave for the shop and walked
+	-- back, bot vs bot 9105159777). Only with the courier dead we walk.
+	local courierDead = bot.theCourier ~= nil and GetCourierState(bot.theCourier) == COURIER_STATE_DEAD
+	if (J.IsFarming(bot) or J.IsPushing(bot) or J.IsDefending(bot)) and not courierDead then
 		return BOT_MODE_DESIRE_NONE
 	end
 
@@ -51,8 +57,10 @@ function GetDesireHelper()
 			hasItemToSell, itemSlot = X.HaveItemToSell();
 			if hasItemToSell then
 				preferedShop = X.GetPreferedSecretShop();
-				if preferedShop ~= nil then
-					return RemapValClamped(  GetUnitToLocationDistance(bot, preferedShop), 6000, 0, 0.75, 0.95 );
+				-- A sale is worth a short walk only (junk is sold at the shop
+				-- passed anyway).
+				if preferedShop ~= nil and GetUnitToLocationDistance(bot, preferedShop) < 1500 then
+					return RemapValClamped(  GetUnitToLocationDistance(bot, preferedShop), 1500, 0, 0.6, 0.8 );
 				end	
 			end
 		end
@@ -175,3 +183,10 @@ function X.IsStronger(bot, enemy)
 	local EPower = enemy:GetEstimatedDamageToTarget(true, bot, 4.0, DAMAGE_TYPE_ALL);
 	return EPower > BPower;
 end
+
+-- Per-mode timing (FunLib/prof).
+local __Prof = require(GetScriptDirectory()..'/FunLib/prof')
+if GetDesire then GetDesire = __Prof.Wrap('secret_shop', GetDesire) end
+if Think then Think = __Prof.Wrap('secret_shop think', Think) end
+
+print('[Load] mode_secret_shop_generic end')

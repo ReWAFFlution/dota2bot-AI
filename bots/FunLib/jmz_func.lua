@@ -1,4 +1,26 @@
 local J = {}
+-- A nil location given to GetUnitToLocationDistance: the engine printed
+-- "parameter 2: expected vectorws but got void" 899 times from 42:21 (bot vs
+-- bot 9103068510) without saying where. Far away instead, and the caller's
+-- stack once per call site.
+if not _G.__GULDGuard then
+	_G.__GULDGuard = true
+	local raw = GetUnitToLocationDistance
+	local seen = {}
+	GetUnitToLocationDistance = function(u, loc)
+		if loc == nil then
+			local tb = debug and debug.traceback and debug.traceback('', 2) or ''
+			local key = tb:sub(1, 300)
+			if not seen[key] then
+				seen[key] = true
+				print('[Bug] GetUnitToLocationDistance(nil):'..tb)
+			end
+			return 99999
+		end
+		return raw(u, loc)
+	end
+end
+
 
 local bDebugMode = ( 1 == 10 )
 local tAllyIDList = GetTeamPlayers( GetTeam() )
@@ -51,6 +73,7 @@ function J.SetUserHeroInit( nAbilityBuildList, nTalentBuildList, sBuyList, sSell
 		nTalentBuildList = J.GetTalentBuildList( tBotSet.Talent )
 		sBuyList = tBotSet.PurchaseList
 		sSellList = tBotSet.SellList
+		bot.bUserItemBuild = true -- item_strategy keeps the user's item list as is
 	end
 	return nAbilityBuildList, nTalentBuildList, sBuyList, sSellList
 end
@@ -107,6 +130,8 @@ function J.CanNotUseAction( bot )
 			or bot:HasModifier( 'modifier_item_forcestaff_active' )
 			or bot:HasModifier( 'modifier_phantom_lancer_phantom_edge_boost' )
 			or bot:HasModifier( 'modifier_tinker_rearm' )
+			-- Charging: any move or attack order cancels Charge of Darkness.
+			or bot:HasModifier( 'modifier_spirit_breaker_charge_of_darkness' )
 
 end
 
@@ -770,11 +795,16 @@ end
 
 function J.IsSuspiciousIllusion( npcTarget )
 	if npcTarget == nil or npcTarget:IsNull() then return false end
-	if npcTarget.is_suspicious_illusion ~= nil then
-		return npcTarget.is_suspicious_illusion
+	-- "Illusion" is final; "not an illusion" is re-checked every second (it
+	-- used to be cached forever, also when decided while the unit was unseen,
+	-- so Terrorblade's illusions ate spells).
+	if npcTarget.is_suspicious_illusion == true then return true end
+	if npcTarget.is_suspicious_illusion == false and (npcTarget.is_suspicious_illusion_t or -99) > DotaTime() - 1 then
+		return false
 	end
+	npcTarget.is_suspicious_illusion_t = DotaTime()
 	if not npcTarget:CanBeSeen() then
-		npcTarget.is_suspicious_illusion = false
+		npcTarget.is_suspicious_illusion = nil
 		return false
 	end
 
@@ -827,6 +857,17 @@ function J.IsSuspiciousIllusion( npcTarget )
 		end
 
 		if GetHeroLevel( tID ) > npcTarget:GetLevel()
+		then
+			npcTarget.is_suspicious_illusion = true
+			return true
+		end
+
+		-- The real hero is where the game last saw that player; a visible copy
+		-- somewhere else is an illusion.
+		local info = GetHeroLastSeenInfo( tID )
+		local dInfo = info and info[1]
+		if dInfo ~= nil and dInfo.time_since_seen < 0.25
+		and J.GetDistance( dInfo.location, npcTarget:GetLocation() ) > 250
 		then
 			npcTarget.is_suspicious_illusion = true
 			return true
@@ -1155,7 +1196,48 @@ function J.WillMagicKillTarget( bot, npcTarget, dmg, nDelay )
 end
 
 
+-- Wraith King's wraith form: dead already, it ends in his death whatever
+-- is done to him. The scepter one is in enemy_is_immune; the one he takes
+-- without Reincarnation has another name (Riki chased the wraith at 3:10 of
+-- 9106490293): any WK modifier with "wraith" or "reincarnat" in it but a
+-- slow. The names seen on a low WK are printed once to learn them.
+local wkModLogged = false
+function J.IsWraithKingWraith( npcTarget )
+	local okN, name = pcall(function() return npcTarget:GetUnitName() end)
+	if not okN or name ~= 'npc_dota_hero_skeleton_king' then return false end
+	local okC, n = pcall(function() return npcTarget:NumModifiers() end)
+	if not okC or not n then return false end
+	local names = {}
+	local found = false
+	for i = 0, n - 1 do
+		local okM, m = pcall(function() return npcTarget:GetModifierName(i) end)
+		if okM and type(m) == 'string' then
+			table.insert(names, m)
+			local lm = string.lower(m)
+			-- Not the passive Reincarnation modifier he always has: "wraith",
+			-- or Reincarnation with "active"/"delay" in the name.
+			if string.find(lm, 'skeleton_king') and not string.find(lm, 'slow') and not string.find(lm, 'aura')
+			and (string.find(lm, 'wraith') or (string.find(lm, 'reincarnat') and (string.find(lm, 'active') or string.find(lm, 'delay')))) then
+				found = true
+			end
+		end
+	end
+	if not wkModLogged then
+		local okH, hp = pcall(function() return npcTarget:GetHealth() end)
+		if okH and hp and hp < 60 then
+			wkModLogged = true
+			print('[Diag] Wraith King at '..hp..' HP, modifiers: '..table.concat(names, ', '))
+		end
+	end
+	if not found then return false end
+	-- And at the wraith's HP (a few points): a false match can't make a full
+	-- HP Wraith King untouchable.
+	local okHP, frac = pcall(function() return npcTarget:GetHealth() / math.max(1, npcTarget:GetMaxHealth()) end)
+	return okHP and frac and frac < 0.1
+end
+
 function J.HasForbiddenModifier( npcTarget )
+	if J.IsWraithKingWraith( npcTarget ) then return true end
 
 	for _, mod in pairs( J.Buff['enemy_is_immune'] )
 	do
@@ -1327,6 +1409,19 @@ function J.GetClosestTeamLane(unit)
 	end
 
 	return v_mid_lane
+end
+
+-- Is this bot the team's first bot? By player id: a handle from
+-- GetTeamMember may not be == to GetBot()'s: "first bot == bot" never
+-- held - the Roshan and Tormentor once-a-minute lines never came,
+-- and the Tormentor's team-healthy flag (set by the first bot) never set
+-- (9106490293).
+function J.IsFirstBotInTeam(bot)
+	local f = J.GetFirstBotInTeam()
+	if not f or not bot then return false end
+	local ok1, a = pcall(function() return f:GetPlayerID() end)
+	local ok2, b = pcall(function() return bot:GetPlayerID() end)
+	return ok1 and ok2 and a == b
 end
 
 function J.GetFirstBotInTeam()
@@ -1539,6 +1634,9 @@ end
 function J.IsGoingOnSomeone( bot )
 
 	local mode = bot:GetActiveMode()
+
+	-- Short fight windows set by FunLib/early_game.lua and FunLib/mid_play.lua.
+	if bot.forceFightUntil and bot.forceFightUntil > DotaTime() then return true end
 
 	return mode == BOT_MODE_ROAM
 		or mode == BOT_MODE_TEAM_ROAM
@@ -5546,9 +5644,15 @@ function J.IsInLaningPhase()
 	if bTurbo and nTime < 8 * 60 then return true end
 	if not bTurbo and nTime < 10 * 60 then return true end
 
-	-- Soft extension: still laning up to 10min (turbo) / 14min (normal) if networth is low
-	if bTurbo and nTime < 10 * 60 and GetBot():GetNetWorth() < 8000 then return true end
-	if not bTurbo and nTime < 14 * 60 and GetBot():GetNetWorth() < 8000 then return true end
+	-- Soft extension: still laning up to 10min (turbo) / 14min (normal) if networth is low.
+	-- Supports only: a poor core needs more farm, not four more minutes of
+	-- "camps only between waves" (Phantom Lancer 46% laning at 10-15 min,
+	-- 316 gold/min while farming, 7.3k at 30:00, bot vs bot 9105717267).
+	local me = GetBot()
+	local okP, myPos = pcall(J.GetPosition, me)
+	if okP and myPos and myPos <= 3 then return false end
+	if bTurbo and nTime < 10 * 60 and me:GetNetWorth() < 8000 then return true end
+	if not bTurbo and nTime < 14 * 60 and me:GetNetWorth() < 8000 then return true end
 
 	return false
 end
@@ -5990,16 +6094,37 @@ function J.IsHumanInLoc(vLoc, nRadius)
 end
 
 function J.GetCurrentRoshanLocation()
-	-- 7.41: Roshan's pit preference switched (day/night swap)
-	if J.CheckTimeOfDay() == 'day'
+	-- The top-left pit (J.Utils.RadiantRoshanLoc, (-2984, 2349)) by day and
+	-- until 15:00, the bottom-right one by night - as ryndrb's 7.41f script
+	-- has it. The 7.41 "swap" (189cf6b) sent the bots to the empty pit every
+	-- time: in 9105791662 the Dire stood at its very center with no Roshan
+	-- at 32:44 and 50:06 (day, bottom-right) and 37:38, 65:55 and 76:34
+	-- (night, top-left); no team killed Roshan in 90 minutes, none in
+	-- 9105761054 either. A pit found empty still sends the team to the
+	-- other one (mode_roshan PitLocation).
+	if DotaTime() < 15 * 60 or J.CheckTimeOfDay() == 'day'
 	then
-		return J.Utils.DireRoshanLoc
-	else
 		return J.Utils.RadiantRoshanLoc
+	else
+		return J.Utils.DireRoshanLoc
 	end
 end
 
+-- Where a bot saw the Tormentor (mode_side_shop notes it): our corner
+-- coordinates are 1600 off ryndrb's 7.41f ones, and the scout looked for it
+-- within 900 of ours. A sighting in the last 5 minutes near one of the two
+-- spots wins over the day/night guess.
+TormentorSeen = TormentorSeen or {}
+function J.NoteTormentor(loc)
+	if not loc then return end
+	TormentorSeen[GetTeam()] = { loc = loc, t = DotaTime() }
+end
 function J.GetTormentorLocation(team)
+	local seen = TormentorSeen[GetTeam()]
+	if seen and DotaTime() - seen.t < 300
+	and (J.GetDistance(seen.loc, RadiantTormentorLoc) < 3000 or J.GetDistance(seen.loc, DireTormentorLoc) < 3000) then
+		return seen.loc
+	end
 	-- 7.41: Tormentor's spawn preference switched (day/night swap)
 	if J.CheckTimeOfDay() == 'day'
 	then
@@ -6010,6 +6135,12 @@ function J.GetTormentorLocation(team)
 end
 
 function J.GetTormentorWaitingLocation(team)
+	-- Next to where it was seen, on our side.
+	local seen = TormentorSeen and TormentorSeen[GetTeam()]
+	if seen and DotaTime() - seen.t < 300 then
+		local dir = J.GetTeamFountain() - seen.loc
+		return seen.loc + dir / math.max(1, (dir.x ^ 2 + dir.y ^ 2) ^ 0.5) * 700
+	end
 	-- 7.41: Tormentor's spawn preference switched (day/night swap)
 	local timeOfday = J.CheckTimeOfDay()
 	if timeOfday == 'day' then

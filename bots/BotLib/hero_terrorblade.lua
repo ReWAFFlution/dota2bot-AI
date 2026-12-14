@@ -8,20 +8,47 @@ local sTalentList = J.Skill.GetTalentList( bot )
 local sAbilityList = J.Skill.GetAbilityList( bot )
 local sRole = J.Item.GetRoleItemsBuyList( bot )
 
+-- The user's picks in 7 analysed games (ability_upgrades_arr): 10 -2 s
+-- Conjure Image cooldown, 15 Sunder without the HP minimum, 20 +8 s Conjure
+-- illusions, 25 -30 s Sunder cooldown. Picked by name below; these sides
+-- (OpenDota's Ability10..17 order) are the fallback.
 local tTalentTreeList = {
 						['t25'] = {0, 10},
 						['t20'] = {10, 0},
-						['t15'] = {0, 10},
+						['t15'] = {10, 0},
 						['t10'] = {10, 0},
 }
 
 local tAllAbilityBuildList = {
-						{1,3,3,2,2,2,2,6,3,3,6,1,1,1,6},--pos1
+						-- From a high-GPM human TB game (7.42 slots: 1 Reflection,
+						-- 2 Conjure Image, 3 Metamorphosis, 6 Sunder): Meta first,
+						-- Conjure maxed, Sunder at 6, Meta next, Reflection last.
+						{3,2,2,3,2,6,2,3,3,1,6,1,1,1,6},--pos1
 }
 
 local nAbilityBuildList = J.Skill.GetRandomBuild( tAllAbilityBuildList )
 
 local nTalentBuildList = J.Skill.GetTalentBuild( tTalentTreeList )
+
+-- By name, whatever the slot order in the game: each wanted talent, then the
+-- other one of its pair (the list GetSkillList expects).
+do
+	local wanted = { 'special_bonus_unique_terrorblade_4', 'special_bonus_unique_terrorblade_sunder_hp_threshold',
+		'special_bonus_unique_terrorblade_5', 'special_bonus_unique_terrorblade' }
+	local idx = {}
+	for i, w in ipairs(wanted) do
+		for j, name in ipairs(sTalentList or {}) do
+			if name == w then idx[i] = j end
+		end
+	end
+	print('[Diag] terrorblade talents: '..table.concat(sTalentList or {}, ', ')..(#idx == 4 and ' (picked by name)' or ' (by tree sides)'))
+	if idx[1] and idx[2] and idx[3] and idx[4] then
+		local list = {}
+		for i = 1, 4 do list[i] = idx[i] end
+		for i = 1, 4 do list[4 + i] = (idx[i] % 2 == 1) and idx[i] + 1 or idx[i] - 1 end
+		nTalentBuildList = list
+	end
+end
 
 local sRoleItemsBuyList = {}
 
